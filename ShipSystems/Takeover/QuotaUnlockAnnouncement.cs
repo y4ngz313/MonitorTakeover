@@ -1,14 +1,13 @@
 ﻿// QuotaUnlockAnnouncement.cs — vanilla-styled unlock announcement shown on the
-// large ship monitor(s) after a quota takeover fully ends. Host builds the
-// display lines from the quota milestone config, broadcasts them, and every
-// client renders locally once its own takeover has finished restoring.
+// large ship monitor(s) after a quota takeover fully ends, or at orbit for a
+// quota whose takeover is turned off. The host builds and cuts the reward screen
+// from the quota milestone config and broadcasts it; every client renders it
+// locally once its own takeover (if any) has finished restoring.
 
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
-using System.Text;
 using BepInEx;
 using TMPro;
 using Unity.Collections;
@@ -17,30 +16,31 @@ using UnityEngine;
 using UnityEngine.Networking;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.HighDefinition;
+using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 
 using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core;
 using Y4NGZCompany.Core.Compat;
-// #611 task 1.3: no Ship Systems import. The ceremony asks Y4NGZCore what the ship's own
-// monitor content is doing, takes its colours from the shared monitor palette, and uses
-// the typewriter maths that moved into Y4NGZCore with it.
-// MonitorRowCeremonyMath / MonitorRowTypewriterStep moved into Y4NGZCore in #611 task 1.3
-// keeping this namespace, so this using resolves into the shared assembly, not Ship Systems.
+// No Ship Systems import. The ceremony asks Y4NGZCore what the ship's own monitor content
+// is doing and takes its colours from the shared monitor palette. MonitorRowCeremonyMath /
+// MonitorRowTypewriterStep ship in this assembly under the Y4NGZCompany.ShipSystems.MonitorRow
+// namespace, so this using resolves here, not to Ship Systems.
 using Y4NGZCompany.ShipSystems.MonitorRow;
+using Y4NGZCompany.Experience.UITheme;
+using Y4NGZCore.Diagnostics;
+using Y4NGZCore.Modules.Net;
 using Y4NGZCore.Modules.ShipSystems;
+using Y4NGZCore.Saves;
 using Y4NGZCompany.ShipSystems.Rendering;
 
 namespace Y4NGZCompany.ShipSystems.Takeover
 {
     internal sealed class QuotaUnlockAnnouncement : MonoBehaviour
     {
-        private const string MessageName = "Y4NGZCompany.QuotaUnlockAnnouncement.v1";
-        private const string MonitorWallPath = "Environment/HangarShip/ShipModels2b/MonitorWall/Cube.001";
         private const string StingClipFileName = "digital_text_sequence_terminal_01.wav";
         private const int RenderWidth = 768;
         private const int RenderHeight = 432;
-        private const int MaxVisibleLines = 10;
         private const float RevealDuration = 1.0f;
         private const float PendingPayloadTimeout = 30f;
         // #451: CCTV holds the primary-monitor scope for the whole duration of
@@ -50,17 +50,42 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         private const float QueuedRetryInterval = 2f;
         private const float QueuedGiveUpSeconds = 900f;
 
+        // Layout A: type sizes, tints and margins in pixels of the 768x432 screen.
+        private const float HeaderMaxSize = 44f;
+        private const float HeaderMinSize = 26f;
+        private const float SmallTextSize = 20f;
+        private const float RowTextSize = 34f;
+        private const float SubLineAlpha = 0.7f;
+        private const float RuleAlpha = 0.35f;
+        private const float MoreRowAlpha = 0.6f;
+        private const float TextInset = 24f;
+        private const float RuleThickness = 2f;
+        private const float HeadingRuleLeft = 72f;
+        private const float HeadingRuleTop = 9f;
+        private const float HeadingRuleGap = 12f;
+        // The title, sub-line and header rule, as top and bottom edges from the screen's top.
+        private const float TitleTop = 6f;
+        private const float TitleBottom = 66f;
+        private const float SubLineTop = 62f;
+        private const float SubLineBottom = 86f;
+        private const float HeaderRuleInset = 64f;
+        private const float HeaderRuleTop = 90f;
+        // TMP's own "show every character" value.
+        private const int RevealAll = 99999;
+        // Stands for one visible character in a typewriter unit string; an invisible one is a space.
+        private const char VisibleUnit = '#';
+
         internal static QuotaUnlockAnnouncement Instance { get; private set; }
 
-        // NGO can recreate CustomMessagingManager per session while the
-        // NetworkManager singleton persists, so re-registration keys off the
-        // messaging manager instance itself.
-        private CustomMessagingManager _registeredMessagingManager;
+        private NamedMessageRegistration _registration;
+        private bool _applicationQuitting;
 
-        // Pending payload from the host, held until the local takeover ends.
+        // Pending screen from the host, held until the local takeover ends. The header name is
+        // the one read when the screen arrived, so a newer takeover payload cannot rename it.
         private bool _hasPending;
         private int _pendingQuota;
-        private string[] _pendingLines = Array.Empty<string>();
+        private string _pendingName = string.Empty;
+        private QuotaRewardScreen _pendingScreen;
         private float _pendingReceivedAt;
 
         // Announcement that was ready to play but could not claim the large
@@ -69,7 +94,8 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         // silently dropped (#451).
         private bool _hasQueued;
         private int _queuedQuota;
-        private string[] _queuedLines = Array.Empty<string>();
+        private string _queuedName = string.Empty;
+        private QuotaRewardScreen _queuedScreen;
         private bool _queuedDebugReplay;
         private float _queuedAt;
         private float _nextQueuedRetryAt;
@@ -78,12 +104,10 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         // as long as CCTV held the wall.
         private bool _queuedBroadcastPlayed;
 
-        // Host-side one-shot: the last quota whose unlocks were announced,
-        // persisted per save so it survives reloads and mid-save mod updates.
+        // The last quota this peer sent and showed; LastAnnouncedQuotaSaveKey persists the sent
+        // one per save.
         private const string LastAnnouncedQuotaSaveKey = "Y4NGZ_UnlockAnnouncementLastQuota";
-        private int _lastSentQuota = -1;
-        private string _lastSentQuotaSaveName;
-        private int _lastShownQuota = -1;
+        private readonly QuotaAnnouncementRecord _record = new QuotaAnnouncementRecord();
         private int _debugReplayQuota = -1;
 
         // Off-screen render rig.
@@ -92,7 +116,12 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         private RenderTexture _renderTexture;
         private Canvas _canvas;
         private TextMeshProUGUI _headerText;
-        private TextMeshProUGUI _bodyText;
+        private TextMeshProUGUI _subLineText;
+        // The UNLOCKED and GRANTED headings, each a container holding its label and two rules.
+        private readonly RectTransform[] _headings = new RectTransform[2];
+        private readonly TextMeshProUGUI[] _rowTexts = new TextMeshProUGUI[QuotaRewardScreen.SlotsWithOneGroup];
+        // Every text the rig draws, for its guards and RenderRig's mesh refresh.
+        private readonly List<TextMeshProUGUI> _rigTexts = new List<TextMeshProUGUI>();
 
         // Own the physical shared-material slot with an isolated clone. Saving
         // the whole material reference makes release exact and prevents
@@ -161,15 +190,15 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         internal static void AbortForExternalTakeover()
         {
             QuotaUnlockAnnouncement instance = Instance;
-            if (instance == null ||
-                (instance._showCoroutine == null && instance._broadcastCoroutine == null &&
-                 instance._generalImprovementsMonitorLease == null &&
-                 instance._bindings.Count == 0 &&
-                 !instance._monitorScopeClaimed &&
-                 !instance._presentationScopeClaimed))
-                return;
-            instance.AbortAndRestore("full monitor takeover started");
+            if (instance != null && instance.IsPresenting)
+                instance.AbortAndRestore("full monitor takeover started");
         }
+
+        // A screen or broadcast is running, or something it claimed is still held.
+        private bool IsPresenting =>
+            _showCoroutine != null || _broadcastCoroutine != null ||
+            _generalImprovementsMonitorLease != null || _bindings.Count > 0 ||
+            _monitorScopeClaimed || _presentationScopeClaimed;
 
         private bool ConsumeDebugReplay(int quota)
         {
@@ -185,8 +214,19 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             if (Instance != null && Instance != this) { Destroy(gameObject); return; }
             Instance = this;
             DontDestroyOnLoad(gameObject);
+            _registration = new NamedMessageRegistration(
+                "Monitor Takeover unlock announcement",
+                new NamedMessageHandler(QuotaRewardScreenWire.MessageName, OnAnnouncementMessage));
             TakeoverManager.OnTakeoverEnded += OnTakeoverEnded;
             StartCoroutine(LoadTickAudio());
+            // Latched now, not at the first Update, so an object recreated by a host payload receives the
+            // reward screen that arrives in the same receive batch; it does nothing while no network session listens.
+            _registration.EnsureRegistered();
+        }
+
+        private void OnApplicationQuit()
+        {
+            _applicationQuitting = true;
         }
 
         private void OnDestroy()
@@ -194,32 +234,35 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             if (Instance != this) return;
             TakeoverManager.OnTakeoverEnded -= OnTakeoverEnded;
             AbortAndRestore("OnDestroy");
-            if (_registeredMessagingManager != null)
-            {
-                try { _registeredMessagingManager.UnregisterNamedMessageHandler(MessageName); } catch { }
-            }
+            _registration.Detach();
             DestroyRig();
+            DestroyClip(ref _tickClip);
+            DestroyClip(ref _ceremonyTickClip);
+            DestroyClip(ref _crtStaticClip);
             Instance = null;
+            if (!_applicationQuitting)
+            {
+                TakeoverBootstrap.Log?.LogWarning(
+                    $"[QuotaUnlockAnnouncement] Destroyed while the game is running (frame {Time.frameCount}, "
+                    + $"active scene '{SceneManager.GetActiveScene().name}'); "
+                    + "the next takeover start creates it again, as do an orbit ceremony on the host and the next quota payload from the host on a client.");
+            }
+        }
+
+        private static void DestroyClip(ref AudioClip clip)
+        {
+            if (clip != null) Destroy(clip);
+            clip = null;
         }
 
         private void Update()
         {
-            NetworkManager nm = NetworkManager.Singleton;
-            CustomMessagingManager messaging = nm != null && nm.IsListening ? nm.CustomMessagingManager : null;
-            if (messaging != null && !ReferenceEquals(messaging, _registeredMessagingManager))
-            {
-                if (_registeredMessagingManager != null)
-                {
-                    try { _registeredMessagingManager.UnregisterNamedMessageHandler(MessageName); } catch { }
-                }
-                messaging.RegisterNamedMessageHandler(MessageName, OnAnnouncementMessage);
-                _registeredMessagingManager = messaging;
-            }
+            _registration.EnsureRegistered();
 
             if (_hasPending && Time.realtimeSinceStartup - _pendingReceivedAt > PendingPayloadTimeout)
             {
                 _hasPending = false;
-                _pendingLines = Array.Empty<string>();
+                _pendingScreen = null;
             }
 
             // A new takeover claiming the wall while we are showing means our
@@ -239,9 +282,9 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         /// host has already broadcast the payload, so every client queues (or
         /// shows) on its own schedule.
         /// </summary>
-        private void QueueAnnouncement(int quota, string[] lines, bool debugReplay, string reason)
+        private void QueueAnnouncement(int quota, string headerName, QuotaRewardScreen screen, bool debugReplay, string reason)
         {
-            if (lines == null || lines.Length == 0)
+            if (screen == null || screen.IsEmpty)
                 return;
 
             if (_hasQueued && _queuedQuota == quota)
@@ -252,7 +295,8 @@ namespace Y4NGZCompany.ShipSystems.Takeover
 
             _hasQueued = true;
             _queuedQuota = quota;
-            _queuedLines = lines;
+            _queuedName = headerName;
+            _queuedScreen = screen;
             _queuedDebugReplay = debugReplay;
             _queuedAt = Time.realtimeSinceStartup;
             _nextQueuedRetryAt = Time.realtimeSinceStartup + QueuedRetryInterval;
@@ -265,7 +309,8 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         {
             _hasQueued = false;
             _queuedQuota = 0;
-            _queuedLines = Array.Empty<string>();
+            _queuedName = string.Empty;
+            _queuedScreen = null;
             _queuedDebugReplay = false;
             _queuedBroadcastPlayed = false;
         }
@@ -294,12 +339,13 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 return;
 
             int quota = _queuedQuota;
-            string[] lines = _queuedLines;
+            string headerName = _queuedName;
+            QuotaRewardScreen screen = _queuedScreen;
             bool debugReplay = _queuedDebugReplay;
             ClearQueuedAnnouncement();
             TakeoverBootstrap.Log?.LogInfo(
                 $"[QuotaUnlockAnnouncement] Dequeued quota {quota} announcement; the large monitor is free.");
-            TryShow(quota, lines, debugReplay);
+            TryShow(quota, headerName, screen, debugReplay);
         }
 
         // ── Trigger ───────────────────────────────────────────────────────────
@@ -308,34 +354,27 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         {
             try
             {
-                if (QuotaProgressionRegistry.EnableUnlockAnnouncement != true) return;
-
                 NetworkManager nm = NetworkManager.Singleton;
                 if (nm != null && nm.IsServer)
                 {
                     int quota = TimeOfDay.Instance != null ? Math.Max(0, TimeOfDay.Instance.timesFulfilledQuota) : 0;
-                    bool debugReplay = ConsumeDebugReplay(quota);
-                    if (!QuotaUnlockAnnouncementPolicy.ShouldDispatch(
-                            quota, GetLastAnnouncedQuota(), debugReplay))
-                        return;
-                    string[] lines = BuildUnlockLines(quota);
-                    if (lines.Length == 0) return;
-                    if (QuotaUnlockAnnouncementPolicy.ShouldPersist(debugReplay))
-                        SetLastAnnouncedQuota(quota);
-                    SendAnnouncement(quota, lines);
-                    TryShow(quota, lines, debugReplay);
+                    // #1741: this takeover reached its end, so a later forced stop owes nothing.
+                    QuotaPresentationGate.TryTakeHostTakeover(out _);
+                    RunHostCeremony(quota);
                     return;
                 }
+
+                if (QuotaProgressionRegistry.EnableUnlockAnnouncement != true) return;
 
                 // Client: the takeover just ended locally — show whatever payload
                 // arrived while it was running.
                 if (_hasPending)
                 {
                     _hasPending = false;
-                    string[] lines = _pendingLines;
-                    _pendingLines = Array.Empty<string>();
+                    QuotaRewardScreen screen = _pendingScreen;
+                    _pendingScreen = null;
                     bool debugReplay = ConsumeDebugReplay(_pendingQuota);
-                    TryShow(_pendingQuota, lines, debugReplay);
+                    TryShow(_pendingQuota, _pendingName, screen, debugReplay);
                 }
             }
             catch (Exception ex)
@@ -344,145 +383,231 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             }
         }
 
+        /// <summary>
+        /// #1741: host. The rewards ceremony for <paramref name="quota"/> and then its ceremony
+        /// point, shared by the end of a takeover and by a quota whose takeover is off (run at
+        /// orbit instead). The point is raised whatever the dispatch did: disabled, refused by
+        /// the one-shot policy, nothing to announce, or failed.
+        /// </summary>
+        internal static void RunHostCeremony(int quota)
+        {
+            try
+            {
+                EnsureInstance();
+                if (Instance != null)
+                    Instance.DispatchHostCeremony(quota);
+            }
+            catch (Exception ex)
+            {
+                TakeoverBootstrap.Log?.LogWarning($"[QuotaUnlockAnnouncement] Quota {quota} ceremony dispatch failed: {ex.Message}");
+            }
+            QuotaProgressionRegistry.RaiseHostCeremonyPoint(quota);
+        }
+
+        private void DispatchHostCeremony(int quota)
+        {
+            if (QuotaProgressionRegistry.EnableUnlockAnnouncement != true) return;
+            bool debugReplay = ConsumeDebugReplay(quota);
+            if (!QuotaUnlockAnnouncementPolicy.ShouldDispatch(
+                    quota, GetLastAnnouncedQuota(), debugReplay))
+                return;
+            QuotaRewardScreen screen = QuotaRewardScreen.Fit(BuildUnlockLines(quota));
+            if (screen.IsEmpty) return;
+            if (QuotaUnlockAnnouncementPolicy.ShouldPersist(debugReplay))
+                SetLastAnnouncedQuota(quota);
+            SendAnnouncement(quota, screen);
+            TryShow(quota, QuotaProgressionRegistry.CeremonyName(quota), screen, debugReplay);
+        }
+
         // ── Networking ────────────────────────────────────────────────────────
 
-        private void SendAnnouncement(int quota, string[] lines)
+        // Up to this size a message goes unfragmented; the takeover payload uses the same rule.
+        private const int NonFragmentedLimitBytes = 1024;
+
+        // The quota, then the screen blob behind its length. The quota leads so a client whose
+        // blob does not decode still knows which quota the host finished presenting.
+        private static void SendAnnouncement(int quota, QuotaRewardScreen screen)
         {
             CustomMessagingManager manager = NetworkManager.Singleton?.CustomMessagingManager;
             if (manager == null) return;
-            string joined = string.Join("\n", lines);
-            if (joined.Length > 1000) joined = joined.Substring(0, 1000);
-            using (var writer = new FastBufferWriter(6144, Allocator.Temp))
+            byte[] blob = QuotaRewardScreenWire.Encode(screen);
+            int size = sizeof(int) * 2 + blob.Length;
+            using (var writer = new FastBufferWriter(size, Allocator.Temp))
             {
                 writer.WriteValueSafe(quota);
-                FixedString4096Bytes payload = joined;
-                writer.WriteValueSafe(payload);
-                manager.SendNamedMessageToAll(MessageName, writer);
+                writer.WriteValueSafe(blob.Length);
+                writer.WriteBytesSafe(blob);
+                manager.SendNamedMessageToAll(QuotaRewardScreenWire.MessageName, writer,
+                    size <= NonFragmentedLimitBytes ? NetworkDelivery.ReliableSequenced : NetworkDelivery.ReliableFragmentedSequenced);
             }
         }
 
         // Per-save one-shot tracking through ES3.
         private int GetLastAnnouncedQuota()
         {
-            string saveName = GameNetworkManager.Instance?.currentSaveFileName;
-            if (string.IsNullOrEmpty(saveName)) return _lastSentQuota;
-            if (_lastSentQuotaSaveName != saveName)
+            string saveName = SaveFiles.CurrentSaveName();
+            if (saveName == null) return _record.LastSentQuota;
+            if (_record.LastSentSaveName != saveName)
             {
-                _lastSentQuotaSaveName = saveName;
-                try { _lastSentQuota = ES3.Load<int>(LastAnnouncedQuotaSaveKey, saveName, -1); }
-                catch (Exception ex)
-                {
-                    _lastSentQuota = -1;
+                _record.LastSentSaveName = saveName;
+                if (!SaveFiles.TryLoad(LastAnnouncedQuotaSaveKey, saveName, -1, out _record.LastSentQuota, out Exception ex))
                     TakeoverBootstrap.Log?.LogWarning($"[QuotaUnlockAnnouncement] Failed loading last announced quota: {ex.Message}");
-                }
             }
-            return _lastSentQuota;
+            return _record.LastSentQuota;
         }
 
         private void SetLastAnnouncedQuota(int quota)
         {
-            _lastSentQuota = quota;
-            string saveName = GameNetworkManager.Instance?.currentSaveFileName;
-            if (string.IsNullOrEmpty(saveName)) return;
-            _lastSentQuotaSaveName = saveName;
-            try { ES3.Save<int>(LastAnnouncedQuotaSaveKey, quota, saveName); }
+            _record.LastSentQuota = quota;
+            string saveName = SaveFiles.CurrentSaveName();
+            if (saveName == null) return;
+            _record.LastSentSaveName = saveName;
+            if (!SaveFiles.TrySave(LastAnnouncedQuotaSaveKey, quota, saveName, out Exception ex))
+                TakeoverBootstrap.Log?.LogWarning($"[QuotaUnlockAnnouncement] Failed persisting last announced quota: {ex.Message}");
+        }
+
+        /// <summary>
+        /// The crew was fired: a new run starts on the same save, so every quota's reward screen is
+        /// sent and shown again. Every peer forgets the last quota it showed and drops a pending or
+        /// queued screen of the fired run; the host also clears the saved last announced quota. A
+        /// client records no save name, so a later host read loads the host's save. Works before
+        /// the announcement exists.
+        /// </summary>
+        internal static void ResetForNewRun(bool isHost)
+        {
+            string saveName = SaveFiles.CurrentSaveName();
+            QuotaUnlockAnnouncement instance = Instance;
+            if (instance != null)
+            {
+                instance._record.Reset(isHost ? saveName : null);
+                instance.DropPendingAndQueued();
+            }
+            if (!isHost || saveName == null) return;
+            if (!SaveFiles.TrySave(LastAnnouncedQuotaSaveKey, -1, saveName, out Exception ex))
+                TakeoverBootstrap.Log?.LogWarning(
+                    $"[QuotaUnlockAnnouncement] Could not clear the last announced quota when the crew was fired ({ex.Message}); "
+                    + "after a reload the fired run's last quota still hides the new run's reward screens up to that quota.");
+        }
+
+        /// <summary>
+        /// This peer left the lobby: a screen on the monitors stops and restores them, a pending
+        /// or queued screen is dropped, and the last sent and shown quotas are forgotten, so the
+        /// next lobby starts clean. The save's last announced quota is untouched; the next host
+        /// read loads it again.
+        /// </summary>
+        internal static void ResetForDisconnect()
+        {
+            QuotaUnlockAnnouncement instance = Instance;
+            if (instance == null) return;
+            try
+            {
+                if (instance.IsPresenting)
+                    instance.AbortAndRestore("disconnect");
+            }
             catch (Exception ex)
             {
-                TakeoverBootstrap.Log?.LogWarning($"[QuotaUnlockAnnouncement] Failed persisting last announced quota: {ex.Message}");
+                TakeoverBootstrap.Log?.LogWarning($"[QuotaUnlockAnnouncement] Could not restore the monitors on disconnect ({ex.Message}); "
+                    + "the reward screen may stay on them until the next takeover; check the monitor wall in the next lobby");
             }
+            instance._record.Reset(null);
+            instance.DropPendingAndQueued();
+        }
+
+        private void DropPendingAndQueued()
+        {
+            _hasPending = false;
+            _pendingScreen = null;
+            ClearQueuedAnnouncement();
         }
 
         private void OnAnnouncementMessage(ulong sender, FastBufferReader reader)
         {
             if (sender != NetworkManager.ServerClientId) return;
-            reader.ReadValueSafe(out int quota);
-            reader.ReadValueSafe(out FixedString4096Bytes payload);
             if (NetworkManager.Singleton?.IsServer == true) return;
+            if (!TryReadInt(reader, out int quota))
+            {
+                WarnMalformedScreen("a reward screen", "MonitorTakeover.RewardScreen.malformed");
+                return;
+            }
+
+            // The host has finished presenting this quota. An arm or an orbit wait this client
+            // still holds for it would start a takeover nobody else sees, so it is dropped and
+            // the ceremony shows now rather than waiting as pending. This runs before the screen
+            // is decoded, so a screen that does not decode still releases the arm.
+            bool takeoverSkipped = QuotaPresentationGate.OnHostCeremonyAnnounced(quota);
+            if (takeoverSkipped)
+            {
+                TakeoverBootstrap.Log?.LogInfo(
+                    $"[QuotaUnlockAnnouncement] Quota {quota}: the host's presentation is over; no takeover here, showing its ceremony now.");
+            }
+
             if (QuotaProgressionRegistry.EnableUnlockAnnouncement != true) return;
 
-            string[] lines = payload.ToString().Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            if (lines.Length == 0) return;
-
-            if (TakeoverManager.IsActive)
+            if (!TryReadBlob(reader, out byte[] blob) || !QuotaRewardScreenWire.TryDecode(blob, out QuotaRewardScreen screen))
             {
-                // The takeover is still running here — hold the payload and show
+                WarnMalformedScreen($"quota {quota}'s reward screen", "MonitorTakeover.RewardScreen.malformed." + quota);
+                return;
+            }
+            if (screen.IsEmpty) return;
+            string headerName = QuotaProgressionRegistry.CeremonyName(quota);
+
+            if (TakeoverManager.IsActive && !takeoverSkipped)
+            {
+                // The takeover is still running here — hold the screen and show
                 // it from the OnTakeoverEnded handler.
                 _hasPending = true;
                 _pendingQuota = quota;
-                _pendingLines = lines;
+                _pendingName = headerName;
+                _pendingScreen = screen;
                 _pendingReceivedAt = Time.realtimeSinceStartup;
                 return;
             }
 
-            TryShow(quota, lines, ConsumeDebugReplay(quota));
+            TryShow(quota, headerName, screen, ConsumeDebugReplay(quota));
+        }
+
+        private static void WarnMalformedScreen(string what, string gateKey)
+        {
+            if (!LogGate.Once(gateKey)) return;
+            TakeoverBootstrap.Log?.LogWarning(
+                $"[QuotaUnlockAnnouncement] Dropped {what} from the host: the message does not decode; "
+                + "this player shows no reward screen for it; check that every player runs the same Monitor Takeover build.");
+        }
+
+        private static bool TryReadInt(FastBufferReader reader, out int value)
+        {
+            value = 0;
+            if (reader.Length - reader.Position < sizeof(int)) return false;
+            reader.ReadValueSafe(out value);
+            return true;
+        }
+
+        // The length is checked against the largest valid screen and the bytes left before
+        // anything is allocated.
+        private static bool TryReadBlob(FastBufferReader reader, out byte[] blob)
+        {
+            blob = null;
+            if (!TryReadInt(reader, out int length)
+                || length <= 0
+                || length > QuotaRewardScreenWire.MaxBlobBytes
+                || length > reader.Length - reader.Position)
+                return false;
+            blob = new byte[length];
+            reader.ReadBytesSafe(ref blob, length);
+            return true;
         }
 
         // ── Line building (host) ──────────────────────────────────────────────
 
-        private static string[] BuildUnlockLines(int quota)
+        private static IReadOnlyList<QuotaRewardScreenLine> BuildUnlockLines(int quota)
         {
-            var lines = new List<string>();
-            QuotaProgressionRegistry.QuotaMilestoneSummary summary = QuotaProgressionRegistry.GetMilestoneSummary(quota);
-            var constellations = new List<string>();
-            var seenConstellations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            if (summary != null && summary.Enabled)
-            {
-                foreach (string name in summary.Contracts) lines.Add("CONTRACT · " + DisplayName(name));
-                foreach (string name in summary.ShipUpgrades) lines.Add("SHIP UPGRADE · " + DisplayName(name));
-                foreach (string name in summary.Constellations)
-                {
-                    if (seenConstellations.Add(name)) constellations.Add(name);
-                }
-            }
-
-            // LethalMoonUnlocks fallback rules: constellations newly unlocked at
-            // exactly this quota (not covered by the Company config list).
-            try
-            {
-                // The source is cumulative by contract, so the "newly unlocked at this quota"
-                // set is the difference between two reads. Asking for a delta instead would
-                // push this subtraction into the provider, which does not know which quota is
-                // being announced.
-                var before = new HashSet<string>(
-                    Y4NGZCore.Modules.Quota.ExternalQuotaUnlocks.GetUnlockedAtQuota(
-                        Y4NGZCore.Modules.Quota.QuotaUnlockCategories.Constellation, quota - 1));
-                foreach (string name in Y4NGZCore.Modules.Quota.ExternalQuotaUnlocks.GetUnlockedAtQuota(
-                             Y4NGZCore.Modules.Quota.QuotaUnlockCategories.Constellation, quota))
-                {
-                    if (!before.Contains(name) && seenConstellations.Add(name)) constellations.Add(name);
-                }
-            }
-            catch { }
-
-            foreach (string name in constellations) lines.Add("CONSTELLATION · " + DisplayName(name));
-
-            if (summary != null && summary.Enabled)
-            {
-                // #862: moons read as the terminal shows them, minus vanilla's numeric prefix.
-                foreach (string name in summary.Moons) lines.Add("MOON · " + DisplayName(QuotaProgressionRegistry.MoonKey(name)));
-                foreach (string name in summary.Suits) lines.Add("SUIT · " + DisplayName(name));
-                foreach (string name in summary.StoreItems) lines.Add("STORE · " + DisplayName(name));
-                if (summary.TokensPerPlayer > 0) lines.Add($"+{summary.TokensPerPlayer} TOKENS PER PLAYER");
-                if (summary.GroupCredits > 0) lines.Add($"+{summary.GroupCredits} CREDITS");
-                if (summary.ShipFuel > 0f && ShipSystemsServices.IsFuelSystemEnabled) lines.Add($"+{summary.ShipFuel:0} FUEL");
-            }
-
-            return lines.ToArray();
-        }
-
-        // "CCTVTerminal" -> "CCTV TERMINAL"; "Pro-flashlight" -> "PRO-FLASHLIGHT".
-        private static string DisplayName(string raw)
-        {
-            raw = (raw ?? string.Empty).Trim();
-            var chars = new List<char>(raw.Length + 8);
-            for (int i = 0; i < raw.Length; i++)
-            {
-                char c = raw[i];
-                if (i > 0 && char.IsUpper(c) && char.IsLower(raw[i - 1])) chars.Add(' ');
-                chars.Add(c);
-            }
-            return new string(chars.ToArray()).ToUpperInvariant();
+            QuotaMilestoneSummary summary = QuotaProgressionRegistry.GetMilestoneSummary(quota);
+            string planetName = string.Empty;
+            if (summary != null && !string.IsNullOrWhiteSpace(summary.ForcedRouteName))
+                TakeoverRoutePolicy.TryResolveRouteName(summary.ForcedRouteName, out _, out planetName);
+            return QuotaRewardScreenLines.Build(
+                quota, summary, QuotaProgressionRegistry.ProgressionEnabled, QuotaRewardPayability.Current(), planetName,
+                upgrade => QuotaProgressionRegistry.IsRewardUpgradeOwned(quota, upgrade));
         }
 
         // ── Ship-wide presentation scope ──────────────────────────────────────
@@ -533,34 +658,34 @@ namespace Y4NGZCompany.ShipSystems.Takeover
 
         // ── Display ───────────────────────────────────────────────────────────
 
-        private void TryShow(int quota, string[] lines, bool debugReplay = false)
+        private void TryShow(int quota, string headerName, QuotaRewardScreen screen, bool debugReplay = false)
         {
-            if (lines == null || lines.Length == 0) return;
+            if (screen == null || screen.IsEmpty) return;
             if (QuotaUnlockAnnouncementPolicy.ShouldSuppressPresentation(
-                    quota, _lastShownQuota, debugReplay))
+                    quota, _record.LastShownQuota, debugReplay))
             {
                 TakeoverBootstrap.Log?.LogInfo(
                     $"[QuotaUnlockAnnouncement] Skipping quota {quota} announcement: policy suppressed " +
-                    $"(lastShown={_lastShownQuota}, debugReplay={debugReplay}).");
+                    $"(lastShown={_record.LastShownQuota}, debugReplay={debugReplay}).");
                 return;
             }
             if (_showCoroutine != null || _broadcastCoroutine != null)
             {
-                QueueAnnouncement(quota, lines, debugReplay, "another quota presentation is on screen");
+                QueueAnnouncement(quota, headerName, screen, debugReplay, "another quota presentation is on screen");
                 return;
             }
             if (TakeoverManager.IsActive)
             {
-                QueueAnnouncement(quota, lines, debugReplay, "a monitor takeover is running");
+                QueueAnnouncement(quota, headerName, screen, debugReplay, "a monitor takeover is running");
                 return;
             }
             // This quota is going on screen now; nothing is left to wait for.
             if (_hasQueued && _queuedQuota == quota)
                 ClearQueuedAnnouncement();
-            _showCoroutine = StartCoroutine(ShowSequence(quota, lines, debugReplay));
+            _showCoroutine = StartCoroutine(ShowSequence(quota, headerName, screen, debugReplay));
         }
 
-        private IEnumerator ShowSequence(int quota, string[] lines, bool debugReplay = false)
+        private IEnumerator ShowSequence(int quota, string headerName, QuotaRewardScreen screen, bool debugReplay = false)
         {
             bool ready = false;
             bool primaryScopeHeld = false;
@@ -586,7 +711,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 if (primaryScopeHeld)
                 {
                     bool alreadyBroadcast = _hasQueued && _queuedQuota == quota && _queuedBroadcastPlayed;
-                    QueueAnnouncement(quota, lines, debugReplay, "primary monitor scope held by another system");
+                    QueueAnnouncement(quota, headerName, screen, debugReplay, "primary monitor scope held by another system");
                     if (!alreadyBroadcast)
                     {
                         _queuedBroadcastPlayed = true;
@@ -598,27 +723,25 @@ namespace Y4NGZCompany.ShipSystems.Takeover
 
             // Mark shown only once the bind succeeded, so a transient bind
             // failure doesn't permanently swallow this quota's announcement.
-            _lastShownQuota = quota;
+            _record.LastShownQuota = quota;
 
             // The reward stays on this monitor, but the rest of the ship joins
             // it: every claim-owned surface holds a Company broadcast and none
             // of them resume normal content before this scope releases.
             ClaimPresentationScope(quota);
 
-            if (lines.Length > MaxVisibleLines)
-            {
-                int hidden = lines.Length - (MaxVisibleLines - 1);
-                lines = lines.Take(MaxVisibleLines - 1).Concat(new[] { $"+{hidden} MORE" }).ToArray();
-            }
-
             float totalSeconds = Mathf.Clamp(QuotaProgressionRegistry.UnlockAnnouncementSeconds, 2f, 15f);
             bool ceremony = QuotaProgressionRegistry.RewardsCeremonyEnabled;
             float started = Time.realtimeSinceStartup;
 
+            // The title, sub-line, headings and rules show with the sting; every row starts hidden.
+            int rows = 0;
             try
             {
-                _headerText.text = $"QUOTA {quota} · NEW AUTHORIZATIONS";
-                _bodyText.text = string.Empty;
+                (string title, string subLine) = QuotaUnlockAnnouncementPolicy.Header(quota, headerName);
+                _headerText.text = title;
+                _subLineText.text = subLine;
+                rows = LayOutScreen(screen);
                 RenderRig();
                 PlayAppearSting();
             }
@@ -629,15 +752,15 @@ namespace Y4NGZCompany.ShipSystems.Takeover
 
             if (!ceremony)
             {
-                // Ceremony disabled: whole-line reveals over RevealDuration and
-                // a hold measured from sequence start, unchanged.
-                float lineInterval = RevealDuration / Mathf.Max(1, lines.Length);
-                for (int i = 0; i < lines.Length; i++)
+                // Ceremony disabled: whole-row reveals over RevealDuration and
+                // a hold measured from sequence start.
+                float rowInterval = RevealDuration / Mathf.Max(1, rows);
+                for (int i = 0; i < rows; i++)
                 {
-                    yield return new WaitForSecondsRealtime(lineInterval);
+                    yield return new WaitForSecondsRealtime(rowInterval);
                     try
                     {
-                        _bodyText.text = string.Join("\n", lines.Take(i + 1));
+                        _rowTexts[i].maxVisibleCharacters = RevealAll;
                         RenderRig();
                         PlayLineTick();
                     }
@@ -652,17 +775,32 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 // Batched schedule: the render-rate floor is a hard bound —
                 // every RenderRig() is a manual HDRP camera pass, so no config
                 // value may produce more renders than the floor allows.
-                MonitorRowTypewriterStep[] steps = MonitorRowCeremonyMath.BuildTypewriterSchedule(
-                    lines,
-                    QuotaProgressionRegistry.CeremonyTypewriterSecondsPerChar,
-                    MonitorRowCeremonyMath.MinRenderStepSeconds,
-                    MonitorRowCeremonyMath.MaxTypingSecondsDefault);
+                MonitorRowTypewriterStep[] steps = Array.Empty<MonitorRowTypewriterStep>();
+                try
+                {
+                    steps = MonitorRowCeremonyMath.BuildTypewriterSchedule(
+                        RevealUnits(rows),
+                        QuotaProgressionRegistry.CeremonyTypewriterSecondsPerChar,
+                        MonitorRowCeremonyMath.MinRenderStepSeconds,
+                        MonitorRowCeremonyMath.MaxTypingSecondsDefault);
+                }
+                catch (Exception ex)
+                {
+                    if (LogGate.Once("MonitorTakeover.Announcement.RewardScheduleFailed"))
+                        TakeoverBootstrap.Log?.LogWarning($"[QuotaUnlockAnnouncement] Reward screen typing could not be scheduled ({ex.Message}); "
+                            + "the rows show at once without typing; check the Text Mesh Pro font on the monitor rig");
+                    try
+                    {
+                        for (int i = 0; i < rows; i++)
+                            _rowTexts[i].maxVisibleCharacters = RevealAll;
+                        RenderRig();
+                    }
+                    catch (Exception renderEx)
+                    {
+                        TakeoverBootstrap.Log?.LogWarning($"[QuotaUnlockAnnouncement] Line render failed: {renderEx.Message}");
+                    }
+                }
 
-                // Completed lines stay in the builder as a fixed prefix; each
-                // step resets to it and appends the current line's visible
-                // slice, so the composed string is the only per-step allocation.
-                var body = new StringBuilder(256);
-                int completedLength = 0;
                 for (int i = 0; i < steps.Length; i++)
                 {
                     // A takeover claiming the wall stomps the saved slot state;
@@ -671,12 +809,9 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                     if (TakeoverManager.IsActive) break;
 
                     MonitorRowTypewriterStep step = steps[i];
-                    string line = lines[step.LineIndex];
                     try
                     {
-                        body.Length = completedLength;
-                        body.Append(line, 0, step.VisibleChars);
-                        _bodyText.text = body.ToString();
+                        _rowTexts[step.LineIndex].maxVisibleCharacters = step.VisibleChars;
                         RenderRig();
                         PlayCeremonyTypeTick();
                     }
@@ -690,12 +825,9 @@ namespace Y4NGZCompany.ShipSystems.Takeover
 
                     if (step.LineCompleted)
                     {
-                        body.Length = completedLength;
-                        body.Append(line).Append('\n');
-                        completedLength = body.Length;
                         if (QuotaProgressionRegistry.CeremonyLineConfirmSting)
                             PlayLineTick();
-                        if (step.LineIndex < lines.Length - 1)
+                        if (step.LineIndex < rows - 1)
                             yield return new WaitForSecondsRealtime(0.15f);
                     }
                 }
@@ -792,8 +924,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             if (_rigRoot != null &&
                 _rigCamera != null &&
                 _canvas != null &&
-                _headerText != null &&
-                _bodyText != null &&
+                RigTextsAlive() &&
                 _renderTexture != null &&
                 _renderTexture.IsCreated())
             {
@@ -845,7 +976,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             // Manually driven (enabled = false, rendered via explicit Camera.Render()
             // calls). Under HDRP a camera without HDAdditionalCameraData cannot resolve
             // into its assigned RenderTexture and instead stomps the backbuffer with its
-            // clear color. Mirrors ShipTurretController.Core.cs's manual-camera pattern.
+            // clear color. Mirrors the manual-camera pattern in ShipTurret.Core.cs (Y4NGZShipSystems).
             HDAdditionalCameraData hdrp = cameraGo.AddComponent<HDAdditionalCameraData>();
             hdrp.clearColorMode = HDAdditionalCameraData.ClearColorMode.Color;
             hdrp.backgroundColorHDR = _rigCamera.backgroundColor;
@@ -864,13 +995,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             background.color = MonitorPalette.MonitorBackground;
             background.raycastTarget = false;
 
-            _headerText = CreateText(canvasRt, "Header", 40f, TextAlignmentOptions.Center, MonitorPalette.MonitorLabel);
-            _headerText.fontStyle = FontStyles.Bold;
-            SetOffsets(_headerText.rectTransform, new Vector2(24f, RenderHeight - 84f), new Vector2(-24f, -20f));
-
-            _bodyText = CreateText(canvasRt, "Body", 30f, TextAlignmentOptions.Top, MonitorPalette.UiAccent);
-            _bodyText.lineSpacing = 8f;
-            SetOffsets(_bodyText.rectTransform, new Vector2(48f, 20f), new Vector2(-48f, -96f));
+            BuildScreenText(canvasRt);
 
             SetLayerRecursive(_rigRoot, 5);
             _canvas.enabled = false;
@@ -901,11 +1026,14 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             _renderTexture = null;
             _canvas = null;
             _headerText = null;
-            _bodyText = null;
+            _subLineText = null;
+            Array.Clear(_headings, 0, _headings.Length);
+            Array.Clear(_rowTexts, 0, _rowTexts.Length);
+            _rigTexts.Clear();
             _audioSource = null;
         }
 
-        private static TextMeshProUGUI CreateText(Transform parent, string name, float size, TextAlignmentOptions alignment, Color color)
+        private TextMeshProUGUI CreateText(Transform parent, string name, float size, TextAlignmentOptions alignment, Color color)
         {
             var go = new GameObject(name, typeof(RectTransform));
             go.transform.SetParent(parent, false);
@@ -921,6 +1049,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             text.color = color;
             text.raycastTarget = false;
             AssignVanillaFont(text);
+            _rigTexts.Add(text);
             return text;
         }
 
@@ -938,10 +1067,150 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 text.font = HUDManager.Instance.clockNumber.font;
         }
 
-        private static void SetOffsets(RectTransform rt, Vector2 offsetMin, Vector2 offsetMax)
+        // Layout A, in pixels from the screen's top-left: the title and sub-line over a rule,
+        // then the UNLOCKED and GRANTED headings and the rows, placed per screen by LayOutScreen.
+        // A text's box is taller than its line, so TMP's ellipsis never fires on height alone.
+        private void BuildScreenText(RectTransform canvas)
         {
-            rt.offsetMin = offsetMin;
-            rt.offsetMax = offsetMax;
+            _headerText = CreateText(canvas, "Header", HeaderMaxSize, TextAlignmentOptions.Center, MonitorPalette.MonitorLabel);
+            _headerText.fontStyle = FontStyles.Bold;
+            _headerText.enableAutoSizing = true;
+            _headerText.fontSizeMin = HeaderMinSize;
+            _headerText.fontSizeMax = HeaderMaxSize;
+            _headerText.overflowMode = TextOverflowModes.Ellipsis;
+            PlaceFromTop(_headerText.rectTransform, TextInset, TitleTop, RenderWidth - TextInset, TitleBottom);
+
+            _subLineText = CreateText(canvas, "SubLine", SmallTextSize, TextAlignmentOptions.Center,
+                UiPalette.WithAlpha(MonitorPalette.MonitorLabel, SubLineAlpha));
+            PlaceFromTop(_subLineText.rectTransform, TextInset, SubLineTop, RenderWidth - TextInset, SubLineBottom);
+
+            PlaceFromTop(CreateRule(canvas, "HeaderRule"), HeaderRuleInset, HeaderRuleTop, RenderWidth - HeaderRuleInset, HeaderRuleTop + RuleThickness);
+
+            _headings[0] = CreateHeading(canvas, "UNLOCKED");
+            _headings[1] = CreateHeading(canvas, "GRANTED");
+
+            for (int row = 0; row < _rowTexts.Length; row++)
+            {
+                TextMeshProUGUI text = CreateText(canvas, "Row" + row, RowTextSize, TextAlignmentOptions.Top, MonitorPalette.UiAccent);
+                text.overflowMode = TextOverflowModes.Ellipsis;
+                RectTransform rt = text.rectTransform;
+                rt.anchorMin = new Vector2(0f, 1f);
+                rt.anchorMax = Vector2.one;
+                rt.pivot = new Vector2(0.5f, 1f);
+                rt.sizeDelta = new Vector2(-2f * TextInset, RowTextSize * 2f);
+                text.gameObject.SetActive(false);
+                _rowTexts[row] = text;
+            }
+        }
+
+        // A heading across the screen's width: its label centred at the top, with a rule from
+        // each side of the label to the screen's margin.
+        private RectTransform CreateHeading(RectTransform canvas, string label)
+        {
+            var go = new GameObject(label + "Heading", typeof(RectTransform));
+            go.transform.SetParent(canvas, false);
+            var root = (RectTransform)go.transform;
+            root.anchorMin = new Vector2(0f, 1f);
+            root.anchorMax = Vector2.one;
+            root.pivot = new Vector2(0.5f, 1f);
+            root.sizeDelta = new Vector2(0f, QuotaRewardScreenLayout.HeadingHeight);
+
+            TextMeshProUGUI text = CreateText(root, "Label", SmallTextSize, TextAlignmentOptions.Top, MonitorPalette.MonitorLabel);
+            text.text = label;
+            PlaceFromTop(text.rectTransform, 0f, 0f, RenderWidth, QuotaRewardScreenLayout.HeadingHeight);
+            float halfWidth = text.GetPreferredValues(label).x * 0.5f;
+            float centre = RenderWidth * 0.5f;
+            PlaceFromTop(CreateRule(root, "RuleLeft"),
+                HeadingRuleLeft, HeadingRuleTop, centre - halfWidth - HeadingRuleGap, HeadingRuleTop + RuleThickness);
+            PlaceFromTop(CreateRule(root, "RuleRight"),
+                centre + halfWidth + HeadingRuleGap, HeadingRuleTop, RenderWidth - HeadingRuleLeft, HeadingRuleTop + RuleThickness);
+            go.SetActive(false);
+            return root;
+        }
+
+        private static RectTransform CreateRule(Transform parent, string name)
+        {
+            var go = new GameObject(name, typeof(RectTransform));
+            go.transform.SetParent(parent, false);
+            Image rule = go.AddComponent<Image>();
+            rule.color = UiPalette.WithAlpha(MonitorPalette.MonitorLabel, RuleAlpha);
+            rule.raycastTarget = false;
+            return (RectTransform)go.transform;
+        }
+
+        // Places rt by its edges, in pixels from its parent's top-left corner.
+        private static void PlaceFromTop(RectTransform rt, float left, float top, float right, float bottom)
+        {
+            rt.anchorMin = new Vector2(0f, 1f);
+            rt.anchorMax = new Vector2(0f, 1f);
+            rt.pivot = new Vector2(0f, 1f);
+            rt.anchoredPosition = new Vector2(left, -top);
+            rt.sizeDelta = new Vector2(right - left, bottom - top);
+        }
+
+        // Shows this screen's headings and rows at their places, every row hidden; returns the
+        // rows used. UNLOCKED rows come first, then GRANTED, each group's +K MORE last.
+        private int LayOutScreen(QuotaRewardScreen screen)
+        {
+            int row = LayOutGroup(0, QuotaRewardScreenLayout.BodyTop, screen.Unlocked, screen.UnlockedHidden, 0);
+            row = LayOutGroup(1, QuotaRewardScreenLayout.GrantedHeadingTop(screen.UnlockedRows), screen.Granted, screen.GrantedHidden, row);
+            for (int hidden = row; hidden < _rowTexts.Length; hidden++)
+                _rowTexts[hidden].gameObject.SetActive(false);
+            return row;
+        }
+
+        private int LayOutGroup(int group, float headingTop, IReadOnlyList<string> lines, int hidden, int row)
+        {
+            int rows = QuotaRewardScreen.Rows(lines.Count, hidden);
+            RectTransform heading = _headings[group];
+            heading.gameObject.SetActive(rows > 0);
+            heading.anchoredPosition = new Vector2(0f, -headingTop);
+            for (int i = 0; i < rows && row < _rowTexts.Length; i++, row++)
+            {
+                bool more = i == lines.Count;
+                TextMeshProUGUI text = _rowTexts[row];
+                text.text = more ? QuotaRewardScreen.MoreText(hidden) : lines[i];
+                text.color = more ? UiPalette.WithAlpha(MonitorPalette.UiAccent, MoreRowAlpha) : MonitorPalette.UiAccent;
+                text.maxVisibleCharacters = 0;
+                text.rectTransform.anchoredPosition = new Vector2(0f, -QuotaRewardScreenLayout.RowTop(headingTop, i));
+                text.gameObject.SetActive(true);
+            }
+            return row;
+        }
+
+        // What the typewriter steps through for each shown row: one unit per character TMP lays
+        // out, up to the last visible one (the ellipsis of a cut row), as maxVisibleCharacters
+        // counts them. A visible character is one step; a space or other invisible one is free.
+        private string[] RevealUnits(int rows)
+        {
+            var units = new string[rows];
+            for (int row = 0; row < rows; row++)
+            {
+                TextMeshProUGUI text = _rowTexts[row];
+                text.maxVisibleCharacters = RevealAll;
+                text.ForceMeshUpdate();
+                TMP_TextInfo info = text.textInfo;
+                int shown = 0;
+                for (int i = 0; i < info.characterCount; i++)
+                {
+                    if (info.characterInfo[i].isVisible) shown = i + 1;
+                }
+                var unitChars = new char[shown];
+                for (int i = 0; i < shown; i++)
+                    unitChars[i] = info.characterInfo[i].isVisible ? VisibleUnit : ' ';
+                units[row] = new string(unitChars);
+                text.maxVisibleCharacters = 0;
+            }
+            return units;
+        }
+
+        private bool RigTextsAlive()
+        {
+            foreach (TextMeshProUGUI text in _rigTexts)
+            {
+                if (text == null) return false;
+            }
+            return _rigTexts.Count > 0;
         }
 
         private static void SetLayerRecursive(GameObject go, int layer)
@@ -956,8 +1225,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         {
             if (_rigCamera == null ||
                 _canvas == null ||
-                _headerText == null ||
-                _bodyText == null ||
+                !RigTextsAlive() ||
                 _renderTexture == null ||
                 !_renderTexture.IsCreated())
             {
@@ -969,8 +1237,13 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             {
                 _canvas.enabled = true;
                 Canvas.ForceUpdateCanvases();
-                _headerText.ForceMeshUpdate();
-                _bodyText.ForceMeshUpdate();
+                // Only a text whose content changed needs a new mesh, so the auto-sized title is
+                // not laid out again on every typing step.
+                foreach (TextMeshProUGUI text in _rigTexts)
+                {
+                    if (text.isActiveAndEnabled && text.havePropertiesChanged)
+                        text.ForceMeshUpdate();
+                }
                 ReassertBindings();
                 _rigCamera.Render();
             }
@@ -1066,7 +1339,9 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             // Vanilla fallback: score and clone the Cube.001 slots. The GI
             // single-material path returned above without changing materials.
 
-            MeshRenderer renderer = FindMonitorWallRenderer();
+            MeshRenderer renderer = MonitorWallLookup.FindScreenRenderer(MonitorWallScreen.Cube001);
+            if (renderer == null)
+                renderer = MonitorWallLookup.FindScreenRendererUnderShip(MonitorWallScreen.Cube001);
             if (renderer == null)
             {
                 TakeoverBootstrap.Log?.LogInfo("[QuotaUnlockAnnouncement] MonitorWall Cube.001 not found; skipping announcement.");
@@ -1091,9 +1366,15 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             if (mirror)
                 OpenBodyCamsCompat.SuspendForAnnouncement();
 
-            int leftIndex = ResolveLeftMonitorMaterialIndex(renderer);
+            int leftIndex = MonitorWallLookup.ResolveMapScreenSlot(renderer);
+            // OpenBodyCams owns any BodyCam-named slot; binding it would
+            // fight OBC's own material rewrite.
             int rightIndex = mirror
-                ? ResolveSecondaryScreenIndex(renderer, leftIndex)
+                ? MonitorWallLookup.ResolveSecondaryScreenSlot(
+                    renderer,
+                    stackalloc int[] { leftIndex },
+                    name => name.IndexOf("BodyCam", StringComparison.OrdinalIgnoreCase) >= 0,
+                    MonitorWallSlotScoring.SecondaryScreenScoreFloor)
                 : -1;
             bool bound = false;
 
@@ -1191,80 +1472,33 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                     if (suspended.Renderer != null)
                         suspended.Renderer.enabled = suspended.WasEnabled;
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    if (Y4NGZCore.Diagnostics.LogGate.Once("MonitorTakeover.Announcement.RestoreCamera"))
+                    {
+                        TakeoverBootstrap.Log?.LogWarning(
+                            $"[QuotaUnlockAnnouncement] Restoring a suspended monitor camera failed ({ex.GetType().Name}: {ex.Message}); it stays disabled.");
+                        TakeoverBootstrap.Log?.LogDebug($"[QuotaUnlockAnnouncement] Monitor camera restore failure: {ex}");
+                    }
+                }
             }
             _suspendedMonitorRenderers.Clear();
 
             if (_suspendedLevelDescription != null)
             {
                 try { _suspendedLevelDescription.enabled = _levelDescriptionWasEnabled; }
-                catch { }
+                catch (Exception ex)
+                {
+                    if (Y4NGZCore.Diagnostics.LogGate.Once("MonitorTakeover.Announcement.RestoreLevelDescription"))
+                    {
+                        TakeoverBootstrap.Log?.LogWarning(
+                            $"[QuotaUnlockAnnouncement] Restoring the moon description text failed ({ex.GetType().Name}: {ex.Message}); it stays hidden.");
+                        TakeoverBootstrap.Log?.LogDebug($"[QuotaUnlockAnnouncement] Moon description restore failure: {ex}");
+                    }
+                }
             }
             _suspendedLevelDescription = null;
             _levelDescriptionWasEnabled = false;
-        }
-
-        private static MeshRenderer FindMonitorWallRenderer()
-        {
-            GameObject exact = GameObject.Find(MonitorWallPath);
-            MeshRenderer renderer = exact != null ? exact.GetComponent<MeshRenderer>() : null;
-            if (renderer != null) return renderer;
-
-            Transform monitor = StartOfRound.Instance != null && StartOfRound.Instance.elevatorTransform != null
-                ? StartOfRound.Instance.elevatorTransform.Find("ShipModels2b/MonitorWall/Cube.001")
-                : null;
-            return monitor != null ? monitor.GetComponent<MeshRenderer>() : null;
-        }
-
-        private static int ResolveLeftMonitorMaterialIndex(MeshRenderer renderer)
-        {
-            Material[] materials;
-            try { materials = renderer.sharedMaterials; } catch { return -1; }
-
-            int mapIndex = StartOfRound.Instance?.mapScreen != null && StartOfRound.Instance.mapScreen.mesh == renderer
-                ? StartOfRound.Instance.mapScreen.materialIndex
-                : -1;
-            if (mapIndex >= 0 && mapIndex < materials.Length) return mapIndex;
-            return materials.Length > 1 ? 1 : -1;
-        }
-
-        // Same scoring as CCTVVanillaMonitorDisplay.ResolveCubeSecondaryScreenIndex:
-        // confident non-map Unlit screen slot, floor keeps the HDRP/Lit bezel out.
-        private static int ResolveSecondaryScreenIndex(MeshRenderer renderer, int leftIndex)
-        {
-            Material[] materials;
-            try { materials = renderer.sharedMaterials; } catch { return -1; }
-            if (materials.Length < 3) return -1;
-
-            int bestIndex = -1;
-            int bestScore = 199;
-            for (int i = 0; i < materials.Length; i++)
-            {
-                if (i == leftIndex) continue;
-                Material material = materials[i];
-                if (material == null) continue;
-
-                string name = material.name ?? string.Empty;
-                // OpenBodyCams owns any BodyCam-named slot; binding it would
-                // fight OBC's own material rewrite.
-                if (name.IndexOf("BodyCam", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-
-                int score = 0;
-                string shaderName = material.shader != null ? material.shader.name : string.Empty;
-                if (shaderName.IndexOf("Unlit", StringComparison.OrdinalIgnoreCase) >= 0) score += 250;
-                if (name.IndexOf("ShipScreen", StringComparison.OrdinalIgnoreCase) >= 0) score += 180;
-                if (name.IndexOf("Map", StringComparison.OrdinalIgnoreCase) >= 0) score -= 120;
-                if (material.HasProperty("_UnlitColorMap")) score += 120;
-                if (material.mainTexture is RenderTexture) score += 70;
-                if (shaderName.IndexOf("HDRP/Lit", StringComparison.OrdinalIgnoreCase) >= 0) score -= 180;
-
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestIndex = i;
-                }
-            }
-            return bestIndex;
         }
 
         private bool BindSlot(MeshRenderer renderer, int slotIndex)
@@ -1315,7 +1549,11 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         {
             if (material == null || texture == null)
                 return;
-            try { material.mainTexture = texture; } catch { }
+            try { material.mainTexture = texture; }
+            catch
+            {
+                // A shader with no main-texture slot; the named maps below carry the texture.
+            }
             string[] properties =
             {
                 "_BaseColorMap",
@@ -1425,13 +1663,21 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         {
             if (_showCoroutine != null)
             {
-                try { StopCoroutine(_showCoroutine); } catch { }
+                try { StopCoroutine(_showCoroutine); }
+                catch
+                {
+                    // A finished coroutine or a host mid-destroy has nothing to stop; the restore below runs either way.
+                }
                 _showCoroutine = null;
                 TakeoverBootstrap.Log?.LogInfo($"[QuotaUnlockAnnouncement] Aborted ({reason}).");
             }
             if (_broadcastCoroutine != null)
             {
-                try { StopCoroutine(_broadcastCoroutine); } catch { }
+                try { StopCoroutine(_broadcastCoroutine); }
+                catch
+                {
+                    // A finished coroutine or a host mid-destroy has nothing to stop; the restore below runs either way.
+                }
                 _broadcastCoroutine = null;
                 TakeoverBootstrap.Log?.LogInfo($"[QuotaUnlockAnnouncement] Broadcast-only presentation aborted ({reason}).");
             }

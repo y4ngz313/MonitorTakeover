@@ -1,5 +1,5 @@
-﻿// Plugin.cs - LGUMonitorTakeover
-// Entry point, config, asset bundle loading, and Harmony wiring.
+﻿// TakeoverBootstrap.cs - LGUMonitorTakeover
+// The presentation's entry point, config, asset bundle loading, and Harmony wiring.
 
 using System;
 using System.IO;
@@ -8,41 +8,29 @@ using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
-using UnityEngine.Video;
+using Y4NGZCore.Diagnostics;
 using Y4NGZCompany.ShipSystems.Takeover;
 
 namespace Y4NGZCompany.Bootstrap
 {
     internal static class TakeoverBootstrap
     {
-        // #612 task 1.4: Monitor Takeover's own Harmony owner id. Sharing com.y4ngz.company
-        // across three future DLLs would have meant UnpatchSelf() in any one of them stripping
-        // the other two's patches, silently, whenever that DLL's host object died.
+        // Monitor Takeover's own Harmony owner id. A shared id would let UnpatchSelf() in any
+        // one DLL strip the others' patches, silently, whenever that DLL's host object died.
         public const string PLUGIN_GUID = Y4NGZCore.Lifecycle.ModuleHarmonyIds.MonitorTakeover;
         public const string PLUGIN_NAME = "Monitor Takeover";
-        public const string PLUGIN_VERSION = "1.1.0";
+        public const string PLUGIN_VERSION = MonitorTakeoverPlugin.Version;
         private const string BUNDLE_FILENAME = "monitortakeover.bundle";
         private const string LEGACY_BUNDLE_FILENAME = "monitortakeover.lethalbundle";
 
-        // #668. The takeover video ships as a LOOSE mp4 beside this assembly, not
-        // as the bundled VideoClip, and this is a correctness fix rather than a
-        // packaging preference.
-        //
-        // monitortakeover.lethalbundle was built with enableTranscoding = false.
-        // A non-transcoded VideoClip keeps no media inside the bundle: it stores
-        // the editor's source path and asks the platform decoder to open THAT at
-        // play time. On any machine that is not the authoring machine the path
-        // does not exist, and Unity says so in one line, every Prepare:
+        // The takeover video ships as a loose mp4 beside this assembly and plays
+        // through VideoPlayer.url. The VideoClip of the same name inside
+        // monitortakeover.lethalbundle is never loaded: the bundle was built with
+        // enableTranscoding = false, so that clip holds only the authoring
+        // machine's source path and every Prepare elsewhere fails with
         //
         //   VideoPlayer cannot play clip : Assets/ModAssets/MonitorTakeover/
         //   y4ngz_monitor_takeover.mp4 — Cannot read file.
-        //
-        // That is why the wall showed CRT static instead of the video on a
-        // profile whose decoder is demonstrably fine (the vanilla map reel plays).
-        // VideoPlayer.source = Url + an absolute path sidesteps the clip asset
-        // entirely, so the shipped file is the media rather than a reference to
-        // media that was never shipped. The bundled clip stays as the fallback:
-        // it costs nothing, and on the authoring machine it still works.
         private const string DEFAULT_VIDEO_FILENAME = "y4ngz_monitor_takeover.mp4";
 
         /// <summary>
@@ -52,37 +40,10 @@ namespace Y4NGZCompany.Bootstrap
         /// </summary>
         internal static string TakeoverVideoPath;
 
-        // #612 task 1.4 (D1): the `internal static object Instance` that used to sit here — and
-        // on ShipSystemsBootstrap, StoreBootstrap and TerminalBootstrap — is gone. All four were
-        // assigned `Y4NGZCompany.Plugin.Instance` once at startup and then read by nothing, in
-        // src/ or tests/, ever. Plugin.Instance is `internal static` on Contracted's plugin type
-        // (Plugin.cs:71), so each was a hard compile break at the assembly boundary in exchange
-        // for no behaviour whatsoever. Deleting them is the whole fix: there is no need to route
-        // through an entry point because there was no need being served.
-        //
-        // Do not re-add. If something ever genuinely needs a MonoBehaviour here, it wants
-        // MonitorTakeoverPlugin.CoroutineHost (this plugin's own hardened #393 host object,
-        // #614 task 3.1), not the plugin component — and certainly not Contracted's, which
-        // this assembly cannot name at all any more.
         internal static ManualLogSource Log;
 
-        // #612 task 1.4: the three quota-rollover handoff flags that used to live here —
-        // QuotaJustCompleted and its siblings — moved to
-        // Y4NGZCore.Modules.Quota.QuotaTakeoverHandoff. They were `internal static` on a type
-        // scheduled to land in the Monitor Takeover DLL, and `internal` does not survive an
-        // assembly boundary, so any consumer outside that DLL would have stopped compiling at
-        // the split. Semantics are unchanged: still three independent per-peer bools, still set
-        // by the rollover hooks in Patches.cs and consumed at SetShipReadyToLand, still not
-        // networked. See that type for why they are not an enum and for the measurement showing
-        // no Ship Systems file ever read them.
-        //
-        // The stale TODO that stood here — "to support non-host clients, broadcast via a custom
-        // ClientRpc; for now the takeover runs on the host only" — was already wrong when it was
-        // written: patch 1b in Patches.cs postfixes SyncNewProfitQuotaClientRpc, which lands on
-        // every peer, and that is what gives clients the flags today.
-
-        // #681. The bundle handle is HELD for the process lifetime instead of being
-        // unloaded once the assets are read, and that is the whole audio fix.
+        // The bundle handle is HELD for the process lifetime instead of being
+        // unloaded once the assets are read.
         //
         // Every takeover AudioClip in monitortakeover.lethalbundle is a streaming
         // clip: the serialized object carries only the header (name, length,
@@ -96,12 +57,9 @@ namespace Y4NGZCompany.Bootstrap
         //   Could not open file archive:/CAB-b9a5c03e.../...resource for read
         //   Failed reading FSB data for audio clip "mumble_05".
         //
-        // which is exactly what the Test 3 profile logged, for all five clips, on
-        // every mumble step — alongside `playing 'mumble_05' (1.40s)
-        // isPlaying=False`. The length in that line is the proof the media really
-        // is in the bundle: unlike the takeover video (#668), nothing here is
-        // missing and nothing needs to ship loose. The samples were simply locked
-        // behind a door this method closed a few milliseconds after opening it.
+        // That repeats on every mumble step while the clip still reports its
+        // length (`playing 'mumble_05' (1.40s) isPlaying=False`): the media is in
+        // the bundle, and unlike the takeover video nothing needs to ship loose.
         //
         // Holding the handle costs one mapped bundle for the session and is what
         // any clip-streaming consumer has to do. Nothing else may call Unload on
@@ -110,13 +68,7 @@ namespace Y4NGZCompany.Bootstrap
         private static AssetBundle _bundle;
 
         // Cached assets from the bundle
-        internal static VideoClip TakeoverVideoClip;
         internal static AudioClip[] MumbleClips = Array.Empty<AudioClip>();
-        // Optional custom alarm clip. If the bundle contains "alarm_takeover"
-        // we use it; otherwise TakeoverManager falls back to an in-game alarm
-        // (ShipAlarmHornConstant etc.) which the user flagged as the wrong feel.
-        // TODO (asset): author and ship a dedicated alarm clip in the bundle.
-        internal static AudioClip AlarmClip;
 
         // Config entries
         internal static ConfigEntry<bool>  CfgEnabled;
@@ -130,18 +82,44 @@ namespace Y4NGZCompany.Bootstrap
         internal static ConfigEntry<bool>  CfgOverrideFifthMonitor;
         internal static ConfigEntry<string> CfgAdditionalMonitorNameTokens;
         internal static ConfigEntry<bool>  CfgVerboseLogging;
-        internal static ConfigEntry<bool>  CfgDumpMonitorHierarchyOnOrbit;
 
         // Harmony
         private static Harmony _harmony;
         private static ConfigFile Config;
 
         /// <summary>
-        /// #861: true once the takeover presentation initialized (enabled, bundle loaded,
+        /// True once the takeover presentation initialized (enabled, bundle loaded,
         /// patches applied). The quota registry runs regardless, and only starts decoding a
         /// takeover's audio files on a peer where a takeover can actually play them.
         /// </summary>
         internal static bool PresentationActive { get; private set; }
+
+        /// <summary>
+        /// Why the presentation is not running, in words a player can act on; null
+        /// while it runs. The DebugTools "Force Completed Quota" control reports it.
+        /// </summary>
+        internal static string PresentationUnavailableReason =>
+            PresentationActive
+                ? null
+                : _presentationUnavailableReason ?? "Monitor Takeover did not finish starting; see the BepInEx log";
+
+        private static string _presentationUnavailableReason;
+
+        /// <summary>
+        /// The load receipt's view of the presentation bundle, with no load: held now (Loaded); its
+        /// file absent (Missing); its file present and the feature enabled but nothing mounted
+        /// (Failed); its file present and the feature off by config (Later).
+        /// </summary>
+        internal static BundleState ReceiptState()
+        {
+            if (_bundle != null)
+                return BundleState.Loaded;
+
+            string dir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            if (dir == null || FindBundlePath(dir, BUNDLE_FILENAME, LEGACY_BUNDLE_FILENAME) == null)
+                return BundleState.Missing;
+            return CfgEnabled != null && CfgEnabled.Value ? BundleState.Failed : BundleState.Later;
+        }
 
         // --------------------------------------------------------------------
         internal static void Initialize(ConfigFile config, ManualLogSource logger, Harmony harmony)
@@ -151,51 +129,59 @@ namespace Y4NGZCompany.Bootstrap
             Config = config;
             BindConfig();
 
+            // Attach the forced-quota debug controller to this plugin's own persistent host so
+            // Y4NGZDebugTools' "Force Completed Quota / Takeover" control reaches a live instance.
+            // Before the two early returns below, so a disabled or bundle-less presentation
+            // answers with PresentationUnavailableReason instead of a bare "Unavailable"; it
+            // applies nothing while the presentation is off.
+            QuotaTakeoverDebugController.EnsureAttached(MonitorTakeoverPlugin.CoroutineHost?.gameObject);
+
             if (!CfgEnabled.Value)
             {
+                _presentationUnavailableReason = "Monitor Takeover is disabled in [General] Enabled";
                 Log.LogInfo($"{PLUGIN_NAME} v{PLUGIN_VERSION} - disabled via config.");
                 return;
             }
+
+            TakeoverHudSettingsRows.Initialize();
 
             ResolveTakeoverVideoPath();
 
             if (!LoadBundle())
             {
+                _presentationUnavailableReason = "the Monitor Takeover asset bundle failed to load";
                 Log.LogError("Asset bundle failed to load - mod is disabled.");
                 return;
             }
 
             _harmony = harmony ?? new Harmony(PLUGIN_GUID);
             _harmony.PatchAll(typeof(ShipSystems.Takeover.Patches));
-            // #612 task 1.4 item (a): the host-authoritative rollover leg is a subscription to
-            // the one QuotaRolloverFinalized event now, not a second postfix on
-            // TimeOfDay.SetNewProfitQuota. Subscribed here, behind the same enable check the
-            // patch was behind, so a config-disabled takeover still arms nothing.
+            // The host-authoritative rollover leg subscribes to the QuotaRolloverFinalized event.
+            // Subscribed here, behind the enable check and the bundle load, so a config-disabled
+            // takeover arms nothing.
             ShipSystems.Takeover.Patches.EnsureRolloverSubscription();
-            // #610: register the monitor-wall surface, the ship-layout subscription and the
+            // Register the monitor-wall surface, the ship-layout subscription and the
             // claim probe before anything can publish a layout change or scan the wall.
             ShipSystems.Takeover.TakeoverMonitorOwnership.EnsureRegistered();
             QuotaUnlockAnnouncement.EnsureInstance();
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
-            // #739: the forced-quota debug controller used to ride on EndingManager, which #713
-            // deleted. Attach it to this plugin's own persistent host so Y4NGZDebugTools'
-            // "Force Completed Quota / Takeover" control reaches a live instance again.
-            QuotaTakeoverDebugController.EnsureAttached(MonitorTakeoverPlugin.CoroutineHost?.gameObject);
-#endif
+            // Pre-synthesize procedural clips (hijack sting, 55 Hz CRT hum, static burst, tick)
+            // and pre-allocate cached CRT static Texture2D frames once at startup (#2226 D1).
+            CRTStatic.EnsurePrePrimed();
 
             PresentationActive = true;
+            _presentationUnavailableReason = null;
             Log.LogInfo($"{PLUGIN_NAME} v{PLUGIN_VERSION} loaded. " +
                         $"Video file: {(TakeoverVideoPath != null ? "OK" : "MISSING")}, " +
-                        $"Video clip (fallback): {(TakeoverVideoClip != null ? "OK" : "MISSING")}, " +
                         $"Mumble clips: {MumbleClips.Length}/5.");
         }
 
         // Config
         private static void BindConfig()
         {
-            // #714: plain sections. G/A/P mirror the buckets in
-            // MonitorTakeoverConfigSchemaMigration, which carries a pre-#714 profile's values
-            // into exactly these (section, key) pairs before the first Bind below runs.
+            // Plain sections. G/A/P are the section names MonitorTakeoverConfigSchemaMigration
+            // owns. Before the first Bind below it renames an older file's keys to the names bound
+            // here (schema 2) and removes the retired keys (schema 3), so an older profile's values
+            // arrive under these (section, key) pairs.
             const string G = MonitorTakeoverConfigSchemaMigration.GeneralSection;
             const string A = MonitorTakeoverConfigSchemaMigration.AudioSection;
             const string P = MonitorTakeoverConfigSchemaMigration.PresentationSection;
@@ -211,7 +197,7 @@ namespace Y4NGZCompany.Bootstrap
                 + "The takeover always waits at least 2 seconds, even at 0, so every player has time "
                 + "to load its audio; the default of 4 is unaffected.");
 
-            // #861: "VoiceVolume" in the file (was "Mumble Volume"); the field keeps its name.
+            // The file key is "VoiceVolume"; the migration renames "Mumble Volume" to it. The field keeps its name.
             CfgMumbleVolume = Config.Bind(A, "VoiceVolume", 0.6f,
                 new ConfigDescription("Volume of the mumbled voice lines that play under the typed dialogue (0 = silent, 1 = full). Replace them with your own files through VoiceFiles.",
                     new AcceptableValueRange<float>(0f, 1f)));
@@ -241,13 +227,6 @@ namespace Y4NGZCompany.Bootstrap
 
             CfgVerboseLogging = Config.Bind(MonitorTakeoverConfigSchemaMigration.DiagnosticsSection, "Verbose Logging", false,
                 "Log detailed bundle asset names during startup. Leave false for normal play.");
-
-            CfgDumpMonitorHierarchyOnOrbit = Config.Bind(
-                MonitorTakeoverConfigSchemaMigration.DiagnosticsSection,
-                "Dump Monitor Hierarchy On Orbit",
-                false,
-                "Writes the full MonitorWall hierarchy to the BepInEx log whenever the ship reaches orbit. Dev-only; leave false for normal play.");
-
         }
 
         // Asset bundle loading
@@ -262,7 +241,7 @@ namespace Y4NGZCompany.Bootstrap
         }
 
         /// <summary>
-        /// Locates the loose takeover mp4 next to this assembly (#668).
+        /// Locates the loose takeover mp4 next to this assembly.
         ///
         /// <para>Two candidates, in order: the plugin directory itself — where the
         /// csproj deploy step and <c>release\stage-all.ps1</c> both put it, beside
@@ -271,9 +250,9 @@ namespace Y4NGZCompany.Bootstrap
         /// else is probed: a wider search would find a stale copy in some other
         /// mod's folder and play it without ever saying which file it chose.</para>
         ///
-        /// <para>Absent is not an error. The bundled VideoClip remains the
-        /// fallback, so a profile that is missing the file behaves exactly as it
-        /// did before this change rather than losing the takeover.</para>
+        /// <para>Absent logs one warning here and nowhere else: the takeover
+        /// still runs, and its monitors carry CRT static instead of the
+        /// video.</para>
         /// </summary>
         private static void ResolveTakeoverVideoPath()
         {
@@ -295,15 +274,14 @@ namespace Y4NGZCompany.Bootstrap
                     TakeoverVideoPath = Path.GetFullPath(candidate);
                     Log.LogInfo(
                         $"[LGUMonitorTakeover] Takeover video file: '{TakeoverVideoPath}'. " +
-                        "This is played through VideoPlayer.url; the bundled clip is only the fallback.");
+                        "This is played through VideoPlayer.url.");
                     return;
                 }
 
                 Log.LogWarning(
                     $"[LGUMonitorTakeover] '{DEFAULT_VIDEO_FILENAME}' was not found in '{dir}' or its Video\\ "
-                    + "subfolder. Falling back to the bundled VideoClip, which cannot decode on most profiles "
-                    + "(the bundle was built without transcoding, so the clip only references the authoring "
-                    + "machine's source file). Deploy the mp4 beside Y4NGZMonitorTakeover.dll.");
+                    + "subfolder. The takeover monitors will show CRT static instead of the video. "
+                    + "Deploy the mp4 beside Y4NGZMonitorTakeover.dll.");
             }
             catch (Exception ex)
             {
@@ -312,22 +290,9 @@ namespace Y4NGZCompany.Bootstrap
             }
         }
 
-        private static AssetBundle FindPreloadedBundle(string probeAssetName)
-        {
-            foreach (AssetBundle bundle in AssetBundle.GetAllLoadedAssetBundles())
-            {
-                if (bundle == null) continue;
-                try
-                {
-                    if (bundle.Contains(probeAssetName) || BundleHasMatchingAsset(bundle, probeAssetName)) return bundle;
-                }
-                catch
-                {
-                    // Best-effort fallback for legacy .lethalbundle deployments.
-                }
-            }
-            return null;
-        }
+        private static AssetBundle FindPreloadedBundle(string probeAssetName) =>
+            Y4NGZCore.Assets.PluginAssets.FindLoadedBundle(
+                bundle => TakeoverBundleProbe.HasAsset(bundle.GetAllAssetNames(), probeAssetName));
 
         private static T LoadFirstAsset<T>(AssetBundle bundle, params string[] assetNames)
             where T : UnityEngine.Object
@@ -335,96 +300,10 @@ namespace Y4NGZCompany.Bootstrap
             foreach (var assetName in assetNames)
             {
                 if (string.IsNullOrWhiteSpace(assetName)) continue;
-                try
-                {
-                    var asset = bundle.LoadAsset<T>(assetName);
-                    if (asset != null) return asset;
-                }
-                catch
-                {
-                    // Keep probing alternate bundle names.
-                }
+                var asset = bundle.LoadAsset<T>(assetName);
+                if (asset != null) return asset;
             }
-
-            string[] bundleAssetNames = GetBundleAssetNames(bundle);
-            foreach (var assetName in assetNames)
-            {
-                if (string.IsNullOrWhiteSpace(assetName)) continue;
-                for (int i = 0; i < bundleAssetNames.Length; i++)
-                {
-                    string candidate = bundleAssetNames[i];
-                    if (!AssetNameMatches(candidate, assetName)) continue;
-
-                    try
-                    {
-                        var asset = bundle.LoadAsset<T>(candidate);
-                        if (asset != null)
-                        {
-                            Log.LogInfo(
-                                $"[LGUMonitorTakeover] Loaded {typeof(T).Name} '{asset.name}' via bundle asset '{candidate}' for key '{assetName}'.");
-                            return asset;
-                        }
-                    }
-                    catch
-                    {
-                        // Keep probing other matched candidates.
-                    }
-                }
-            }
-
             return null;
-        }
-
-        private static bool BundleHasMatchingAsset(AssetBundle bundle, string assetName)
-        {
-            string[] bundleAssetNames = GetBundleAssetNames(bundle);
-            for (int i = 0; i < bundleAssetNames.Length; i++)
-            {
-                if (AssetNameMatches(bundleAssetNames[i], assetName)) return true;
-            }
-            return false;
-        }
-
-        private static string[] GetBundleAssetNames(AssetBundle bundle)
-        {
-            try { return bundle?.GetAllAssetNames() ?? Array.Empty<string>(); }
-            catch { return Array.Empty<string>(); }
-        }
-
-        private static bool AssetNameMatches(string bundleAssetName, string requestedName)
-        {
-            if (string.IsNullOrWhiteSpace(bundleAssetName) || string.IsNullOrWhiteSpace(requestedName))
-                return false;
-
-            string bundleNorm = NormalizeAssetName(bundleAssetName);
-            string requestNorm = NormalizeAssetName(requestedName);
-            if (bundleNorm.Equals(requestNorm, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            string bundleLeaf = GetAssetLeaf(bundleNorm);
-            string requestLeaf = GetAssetLeaf(requestNorm);
-            if (bundleLeaf.Equals(requestLeaf, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            string bundleStem = Path.GetFileNameWithoutExtension(bundleLeaf);
-            string requestStem = Path.GetFileNameWithoutExtension(requestLeaf);
-            if (bundleStem.Equals(requestStem, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            return bundleNorm.EndsWith("/" + requestLeaf, StringComparison.OrdinalIgnoreCase)
-                || bundleNorm.EndsWith("/" + requestStem, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string NormalizeAssetName(string assetName)
-        {
-            return (assetName ?? string.Empty).Replace('\\', '/').Trim();
-        }
-
-        private static string GetAssetLeaf(string assetName)
-        {
-            string normalized = NormalizeAssetName(assetName);
-            int slash = normalized.LastIndexOf('/');
-            return slash >= 0 ? normalized.Substring(slash + 1) : normalized;
         }
 
         private static bool LoadBundle()
@@ -437,12 +316,9 @@ namespace Y4NGZCompany.Bootstrap
                 if (bundlePath == null)
                 {
                     Log.LogError($"Bundle not found in {dir} (looked for {BUNDLE_FILENAME} and {LEGACY_BUNDLE_FILENAME}).");
-                    // #614 task 3.1: this said "alongside Y4NGZCompany.dll", which stopped being
-                    // true when the takeover left that assembly. FindBundlePath probes the
-                    // directory of the EXECUTING assembly, which is this one, so a player who
-                    // followed the old instruction would have put the bundle in a directory
-                    // nothing here ever looks at. The directory is already printed on the line
-                    // above; naming the assembly as well is what makes the two agree.
+                    // FindBundlePath probes the directory of the EXECUTING assembly, which is
+                    // this one. The directory is already printed on the line above; naming the
+                    // assembly as well is what makes the two agree.
                     Log.LogError(
                         "Deploy monitortakeover.bundle or monitortakeover.lethalbundle alongside "
                         + "Y4NGZMonitorTakeover.dll, in the directory named above. It is NOT read "
@@ -450,10 +326,13 @@ namespace Y4NGZCompany.Bootstrap
                     return false;
                 }
 
-                // #681: _bundle first. Now that the handle is held for the session,
+                // _bundle first. The handle is held for the session, so
                 // a second LoadBundle must reuse it — LoadFromFile on an already
                 // mounted bundle returns null, and the retry would report a corrupt
                 // bundle for a bundle that is loaded and fine.
+                // The probe name is the bundled mp4's file name. It only recognises a bundle that is
+                // already mounted (the clip itself is not loaded from it), so a rebuilt bundle must
+                // keep an asset with that name or this probe must change.
                 AssetBundle bundle = _bundle
                     ?? FindPreloadedBundle("y4ngz_monitor_takeover")
                     ?? AssetBundle.LoadFromFile(bundlePath);
@@ -464,8 +343,7 @@ namespace Y4NGZCompany.Bootstrap
                 }
 
                 // Diagnostic dump: every asset name in the bundle.
-                // Unity sometimes lowercases / path-prefixes asset names
-                // (e.g. "assets/modassets/monitortakeover/alarm_takeover.wav").
+                // Unity sometimes lowercases / path-prefixes asset names.
                 // Print them all so the user can confirm the exact strings to
                 // pass to LoadAsset<>() for new assets.
                 if (CfgVerboseLogging.Value)
@@ -483,12 +361,6 @@ namespace Y4NGZCompany.Bootstrap
                     }
                 }
 
-                // Video clip
-                TakeoverVideoClip = LoadFirstAsset<VideoClip>(bundle, "y4ngz_monitor_takeover");
-                if (TakeoverVideoClip == null)
-                    Log.LogWarning("Could not load 'y4ngz_monitor_takeover' from bundle. " +
-                                   "Monitors will go dark instead of showing video.");
-
                 // Mumble audio
                 var clips = new System.Collections.Generic.List<AudioClip>();
                 for (int i = 1; i <= 5; i++)
@@ -501,18 +373,11 @@ namespace Y4NGZCompany.Bootstrap
                 }
                 MumbleClips = clips.ToArray();
 
-                // Optional custom alarm clip (preferred over in-game alarms).
-                AlarmClip = LoadFirstAsset<AudioClip>(bundle, "alarm_takeover");
-                if (AlarmClip == null)
-                    Log.LogInfo("Bundle has no 'alarm_takeover' clip - TakeoverManager will fall back to an in-game alarm. " +
-                                "(TODO: ship a dedicated takeover alarm asset.)");
-
-                // #681. The bundle stays mounted; see the _bundle field comment for
-                // why unloading it here silently broke every takeover clip. The
-                // preload below is not the fix, it is the diagnosis: it forces the
-                // FSB payload resident now, so a clip that genuinely cannot decode
-                // says so once at load rather than as a wall of Unity errors in the
-                // middle of the takeover.
+                // The bundle stays mounted; see the _bundle field comment for why
+                // unloading it would silence every takeover clip. The preload below
+                // forces the FSB payload resident now, so a clip that genuinely
+                // cannot decode says so once at load rather than as a wall of Unity
+                // errors in the middle of the takeover.
                 _bundle = bundle;
                 PreloadBundledAudio();
                 Log.LogInfo("Bundle loaded successfully (kept mounted so streamed audio clips stay readable).");
@@ -526,7 +391,7 @@ namespace Y4NGZCompany.Bootstrap
         }
 
         /// <summary>
-        /// Forces every bundled takeover clip's sample data resident at load (#681).
+        /// Forces every bundled takeover clip's sample data resident at load.
         ///
         /// <para><see cref="AudioClip.LoadAudioData"/> pulls the FSB payload through
         /// the still-mounted bundle archive. For the clips authored as
@@ -535,17 +400,14 @@ namespace Y4NGZCompany.Bootstrap
         /// keeps working, which is why <see cref="_bundle"/> is held either way.</para>
         ///
         /// <para>A failure here is reported, not thrown. The takeover degrades to a
-        /// silent one exactly as it did before, but the reason lands in the log at
+        /// silent one, but the reason lands in the log at
         /// startup — next to the clip's name — instead of arriving as
         /// "Failed reading FSB data" once per playback attempt with nothing in the
         /// message tying it to this mod.</para>
         /// </summary>
         private static void PreloadBundledAudio()
         {
-            var clips = new System.Collections.Generic.List<AudioClip>(MumbleClips);
-            clips.Add(AlarmClip);
-
-            foreach (AudioClip clip in clips)
+            foreach (AudioClip clip in MumbleClips)
             {
                 if (clip == null) continue;
                 try

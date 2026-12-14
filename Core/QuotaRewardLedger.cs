@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Y4NGZCore.Modules.Quota;
 
 namespace Y4NGZCompany.Core
 {
@@ -18,16 +19,21 @@ namespace Y4NGZCompany.Core
 
     /// <summary>
     /// Ledger policy for one-shot quota milestone rewards. A reward id is only ever written as
-    /// paid when the grant actually delivered something; a grant that delivered nothing (no
-    /// provider, no fuel headroom, no terminal) is recorded in a distinct deferred state and
-    /// retried on the next reward pass. Every entry is a plain ledger token, so an older build
-    /// reading a ledger that contains deferred markers simply ignores them and still sees the
-    /// reward as unpaid — which is the correct behaviour for a reward that was never granted.
+    /// paid when the grant actually delivered something, or for a free ship upgrade the ship
+    /// already owns; a grant that delivered nothing (no provider, no fuel headroom, no terminal)
+    /// is recorded in a distinct deferred state and stays owed. An upgrade paid because the ship
+    /// owned it also gets an owned marker beside its paid token, so the reward screen leaves it
+    /// off. Every entry is a plain ledger token, so an older build reading a ledger that contains
+    /// deferred or owned markers simply ignores them: a deferred reward still reads as unpaid,
+    /// which is correct for a reward that was never granted.
     /// </summary>
     internal static class QuotaRewardLedger
     {
         /// <summary>Suffix that turns a reward id into its "owed but not granted" marker.</summary>
         internal const string DeferredSuffix = ":deferred";
+
+        /// <summary>Suffix that marks an upgrade reward paid because the ship already owned it.</summary>
+        internal const string OwnedSuffix = ":owned";
 
         /// <summary>
         /// One-shot marker recording that this ledger has been healed of fuel rewards written
@@ -37,8 +43,20 @@ namespace Y4NGZCompany.Core
         internal const string FuelHealMarker = "schema:fuel-heal.v1";
 
         private const string FuelKind = "fuel";
+        internal const string ItemLedgerKind = "item";
+        internal const string UpgradeLedgerKind = "upgrade";
 
         internal static string RewardId(int quota, string kind) => "q" + quota + ":" + (kind ?? string.Empty);
+
+        // Target normalization is only for the persisted id; providers keep the original name.
+        internal static string RewardId(int quota, string kind, string target)
+        {
+            string normalized = NormalizeTarget(target);
+            return normalized.Length == 0 ? RewardId(quota, kind) : RewardId(quota, kind) + ":" + normalized;
+        }
+
+        private static string NormalizeTarget(string target) =>
+            (target ?? string.Empty).Trim().ToLowerInvariant().Replace(':', '_').Replace(';', '_');
 
         internal static string DeferredId(string rewardId) => (rewardId ?? string.Empty) + DeferredSuffix;
 
@@ -47,6 +65,117 @@ namespace Y4NGZCompany.Core
 
         internal static bool IsDeferred(ICollection<string> ledger, string rewardId) =>
             !IsPaid(ledger, rewardId) && ledger != null && !string.IsNullOrEmpty(rewardId) && ledger.Contains(DeferredId(rewardId));
+
+        /// <summary>
+        /// True when the reward pass recorded <paramref name="upgrade"/>'s free upgrade for
+        /// <paramref name="quota"/> as paid because the ship already owned it.
+        /// </summary>
+        internal static bool WasOwned(ICollection<string> ledger, int quota, string upgrade) =>
+            ledger != null && ledger.Contains(RewardId(quota, UpgradeLedgerKind, upgrade) + OwnedSuffix);
+
+        /// <summary>
+        /// Offers a milestone through Core while retaining the caller's persisted ledger kind.
+        /// Only a delivered grant consumes the action; absent providers and full purses stay owed.
+        /// </summary>
+        internal static QuotaRewardOutcome ApplyBrokered(
+            ICollection<string> ledger,
+            int quota,
+            string ledgerKind,
+            string coreRewardKind,
+            float amount,
+            out bool wasDeferred,
+            out QuotaRewardResult observed,
+            out bool ledgerChanged) =>
+            ApplyBrokered(ledger, quota, ledgerKind, coreRewardKind, amount, string.Empty,
+                out wasDeferred, out observed, out ledgerChanged);
+
+        /// <summary>Offers a named grant with its own paid/deferred ledger identity.</summary>
+        internal static QuotaRewardOutcome ApplyBrokered(
+            ICollection<string> ledger,
+            int quota,
+            string ledgerKind,
+            string coreRewardKind,
+            float amount,
+            string targetId,
+            out bool wasDeferred,
+            out QuotaRewardResult observed,
+            out bool ledgerChanged) =>
+            ApplyBrokered(ledger, quota, ledgerKind, coreRewardKind, amount, targetId, false,
+                out wasDeferred, out observed, out ledgerChanged);
+
+        // ownedIsPaid: a NoHeadroom answer means the target already holds the grant (a free ship
+        // upgrade the ship owns), so it is recorded as paid, with the owned marker, instead of
+        // staying owed.
+        private static QuotaRewardOutcome ApplyBrokered(
+            ICollection<string> ledger,
+            int quota,
+            string ledgerKind,
+            string coreRewardKind,
+            float amount,
+            string targetId,
+            bool ownedIsPaid,
+            out bool wasDeferred,
+            out QuotaRewardResult observed,
+            out bool ledgerChanged)
+        {
+            string rewardId = RewardId(quota, ledgerKind, targetId);
+            wasDeferred = IsDeferred(ledger, rewardId);
+            observed = QuotaRewardResult.Deferred;
+            ledgerChanged = false;
+            if (ledger == null || amount <= 0f)
+                return QuotaRewardOutcome.NotConfigured;
+            if (IsPaid(ledger, rewardId))
+                return QuotaRewardOutcome.AlreadyPaid;
+
+            // The broker answers Deferred for an absent provider; a separate availability
+            // probe could drift out of step with the offer.
+            observed = QuotaRewardBroker.Offer(new QuotaRewardGrant(
+                coreRewardKind, rewardId, quota, amount, wasDeferred, targetId));
+            bool owned = ownedIsPaid && observed == QuotaRewardResult.NoHeadroom;
+            QuotaRewardOutcome outcome = RecordGrant(
+                ledger, rewardId, owned || Y4NGZCore.Modules.Quota.QuotaRewardOutcome.Consumes(observed), out ledgerChanged);
+            if (owned && !ledger.Contains(rewardId + OwnedSuffix))
+            {
+                ledger.Add(rewardId + OwnedSuffix);
+                ledgerChanged = true;
+            }
+            return outcome;
+        }
+
+        /// <summary>
+        /// Offers cached milestone grants without depending on config or engine types: each item
+        /// as <c>next_landing_item</c> and each upgrade as one <c>ship_upgrade</c> level, under its
+        /// own targeted ledger id. An upgrade the ship already owns (the provider answers
+        /// NoHeadroom) is recorded as paid; every other undelivered grant stays owed.
+        /// </summary>
+        internal static void OfferMilestoneGrants(
+            ICollection<string> ledger,
+            int quota,
+            IEnumerable<KeyValuePair<string, int>> items,
+            IEnumerable<string> upgrades,
+            out bool ledgerChanged)
+        {
+            ledgerChanged = false;
+            if (ledger == null) return;
+            if (items != null)
+            {
+                foreach (KeyValuePair<string, int> item in items)
+                {
+                    ApplyBrokered(ledger, quota, ItemLedgerKind, QuotaRewardKinds.NextLandingItem,
+                        item.Value, item.Key, out _, out _, out bool changed);
+                    ledgerChanged |= changed;
+                }
+            }
+            if (upgrades != null)
+            {
+                foreach (string upgrade in upgrades)
+                {
+                    ApplyBrokered(ledger, quota, UpgradeLedgerKind, QuotaRewardKinds.ShipUpgrade,
+                        1, upgrade, true, out _, out _, out bool changed);
+                    ledgerChanged |= changed;
+                }
+            }
+        }
 
         /// <summary>
         /// Applies one milestone reward exactly once. <paramref name="grant"/> must report whether
@@ -81,7 +210,14 @@ namespace Y4NGZCompany.Core
             if (ledger.Contains(rewardId))
                 return QuotaRewardOutcome.AlreadyPaid;
 
-            if (!providerAvailable || grant == null || !grant(amount))
+            return RecordGrant(ledger, rewardId, providerAvailable && grant != null && grant(amount), out ledgerChanged);
+        }
+
+        private static QuotaRewardOutcome RecordGrant(
+            ICollection<string> ledger, string rewardId, bool granted, out bool ledgerChanged)
+        {
+            ledgerChanged = false;
+            if (!granted)
             {
                 string deferredId = DeferredId(rewardId);
                 if (!ledger.Contains(deferredId))
@@ -100,16 +236,6 @@ namespace Y4NGZCompany.Core
             }
             return QuotaRewardOutcome.Granted;
         }
-
-        internal static bool HasDeferredRewards(IEnumerable<string> ledger) =>
-            ledger != null && ledger.Any(entry => entry != null && entry.EndsWith(DeferredSuffix, StringComparison.Ordinal));
-
-        /// <summary>
-        /// Deferred delivery is the mechanism, not an optional nicety: a reward already carrying
-        /// a deferred marker is retried whether or not the optional-reward retry config is on.
-        /// </summary>
-        internal static bool ShouldRetryRewards(bool retryOptionalRewardsEnabled, IEnumerable<string> ledger) =>
-            retryOptionalRewardsEnabled || HasDeferredRewards(ledger);
 
         /// <summary>
         /// One-time repair of ledgers written before the fuel success predicate was fixed. The
@@ -141,5 +267,19 @@ namespace Y4NGZCompany.Core
                 if (!char.IsDigit(entry[index])) return false;
             return true;
         }
+
+        /// <summary>The saved ledger string as an ordinal set; empty entries are dropped.</summary>
+        internal static HashSet<string> Parse(string raw) => new HashSet<string>(
+            (raw ?? string.Empty).Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);
+
+        /// <summary>The ledger as its saved string: entries sorted ordinally, joined with ';'.</summary>
+        internal static string Serialize(IEnumerable<string> ledger) =>
+            string.Join(";", (ledger ?? Array.Empty<string>()).OrderBy(item => item, StringComparer.Ordinal));
+
+        /// <summary>
+        /// The ledger a new run starts from: no reward paid or owed, and the fuel heal marker, so
+        /// loading it never heals anything.
+        /// </summary>
+        internal static HashSet<string> NewRunLedger() => new HashSet<string>(StringComparer.Ordinal) { FuelHealMarker };
     }
 }

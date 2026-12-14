@@ -1,23 +1,22 @@
 // TakeoverSoundtrack.cs - LGUMonitorTakeover
 //
-// #715: resolves the host's published soundtrack decision into something the
+// Resolves the host's published soundtrack decision into something the
 // quota takeover can try to play. Modelled on TakeoverAudioOverrides: TakeoverAudioPolicy
 // owns the sandboxing and the SHA-256 host/client verification, and a local file is decoded
 // by TakeoverAudioOverrides' one cache; this only turns a verified, decoded clip or a cached
 // link into a plan.
 //
-// #861: a plan is not proof of playback. TakeoverManager confirms that the planned source
+// A plan is not proof of playback. TakeoverManager confirms that the planned source
 // actually started (a local clip playing, a VideoPlayer prepared with an enabled audio track)
 // and drops a failed Replace back to the built-in bed.
 //
 // Quota takeovers only, like every other loose-file override: a takeover without a
 // payload never reads a plan.
 
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
 using UnityEngine;
 
-using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core;
+using Y4NGZCore.Modules.Net;
 
 namespace Y4NGZCompany.ShipSystems.Takeover
 {
@@ -70,11 +69,56 @@ namespace Y4NGZCompany.ShipSystems.Takeover
 
     internal static class TakeoverSoundtrack
     {
+        // Why the current plan's file does not play on this peer, reported when a takeover
+        // resolves that plan, so a plan no takeover plays never queues a tip. The host's refusal
+        // of its own pick belongs to the Off plan it then publishes; a peer's refusal of a
+        // published file belongs to that file and checksum.
+        private readonly struct FileRefusal
+        {
+            internal readonly bool HostOwn;
+            internal readonly string Source;
+            internal readonly string Hash;
+            internal readonly string Setting;
+            internal readonly TakeoverMediaProblem Problem;
+            internal readonly string Reason;
+
+            internal FileRefusal(bool hostOwn, string source, string hash, string setting,
+                TakeoverMediaProblem problem, string reason)
+            {
+                HostOwn = hostOwn;
+                Source = source ?? string.Empty;
+                Hash = hash ?? string.Empty;
+                Setting = setting;
+                Problem = problem;
+                Reason = reason;
+            }
+
+            internal bool IsSet => Source != null && Source.Length > 0;
+        }
+
+        private static FileRefusal _refusal;
+
+        /// <summary>A new host plan: nothing it refused so far applies.</summary>
+        internal static void ForgetRefusal() => _refusal = default;
+
         /// <summary>
-        /// #861: runs when the host publishes the plan and when a client receives it. A local
-        /// file is verified against the host's hash here and starts decoding at once; a link is
-        /// decoded by a VideoPlayer at playback time, so all this can do for one is make sure
-        /// the download has started.
+        /// The host cannot use its own soundtrack file <paramref name="check"/> and publishes no
+        /// soundtrack. Reported when its takeover resolves that plan, under
+        /// <paramref name="setting"/>, the key the host read it from.
+        /// </summary>
+        internal static void RecordHostRefusal(TakeoverAudioFileCheck check, string setting)
+        {
+            TakeoverMediaFiles.Accept(false, TakeoverMediaSource.OwnPick, true, null, check.Status, check.Detail, null,
+                out TakeoverMediaProblem problem, out string reason);
+            _refusal = new FileRefusal(true, check.Name, null, setting, problem, reason);
+        }
+
+        /// <summary>
+        /// Runs when the host publishes the plan and when a client receives it. A local
+        /// file is checked against the host's hash here (<see cref="TakeoverMediaFiles.Accept"/>)
+        /// and starts decoding at once; a refusal is recorded for the takeover that resolves this
+        /// plan to report. A link is decoded by a VideoPlayer at playback time, so all this can do
+        /// for one is make sure the download has started.
         /// </summary>
         internal static void Prepare(MonoBehaviour owner, TakeoverSoundtrackPlanWire wire)
         {
@@ -86,11 +130,12 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 return;
             }
 
-            TakeoverAudioFileCheck check = TakeoverAudioPolicy.VerifyPublishedFile(
-                QuotaProgressionRegistry.MediaDirectory, "Soundtrack", wire.Source, wire.Hash);
-            if (!check.Accepted)
-                TakeoverBootstrap.Log?.LogWarning("[TakeoverSoundtrack] " + check.Describe("no soundtrack plays on this player"));
-            TakeoverAudioOverrides.SelectSoundtrack(owner, wire, TakeoverAudioOverrideFile.From(check));
+            string setting = QuotaAudioKeys.PublishedSetting(QuotaAudioKeys.SoundtrackKey, QuotaProgressionRegistry.CurrentPayloadQuota);
+            TakeoverAudioFileCheck local = TakeoverAudioPolicy.CheckHostFile(QuotaProgressionRegistry.MediaDirectory, setting, wire.Source);
+            bool accepted = TakeoverMediaFiles.Accept(false, TakeoverMediaSource.Host, NetworkRole.IsServerFlagSet(), wire.Hash,
+                local.Status, local.Detail, () => local.Hash, out TakeoverMediaProblem problem, out string reason);
+            _refusal = accepted ? default : new FileRefusal(false, wire.Source, wire.Hash, setting, problem, reason);
+            TakeoverAudioOverrides.SelectSoundtrack(owner, wire, accepted ? TakeoverAudioOverrideFile.From(local) : default);
         }
 
         /// <summary>
@@ -103,10 +148,21 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         internal static TakeoverSoundtrackPlan ResolvePlan(
             TakeoverSoundtrackPlanWire wire, string configuredMediaFile, AudioClip localClip)
         {
-            if (wire.IsOff) return default;
+            if (wire.IsOff)
+            {
+                if (_refusal.HostOwn && NetworkRole.IsServerFlagSet())
+                    ReportRefusal();
+                return default;
+            }
 
             if (YoutubeVideoResolver.IsYoutubeUrl(wire.Source))
             {
+                if (!YoutubeVideoResolver.IsAllowed)
+                {
+                    TakeoverMediaNoticeHub.Report(wire.Source, TakeoverMediaProblem.YoutubeOff, TakeoverMediaRole.Soundtrack);
+                    return default;
+                }
+
                 if (YoutubeVideoResolver.TryNormalizeYoutubeUrl(wire.Source, out string soundtrackUrl)
                     && YoutubeVideoResolver.TryNormalizeYoutubeUrl(configuredMediaFile, out string mediaUrl)
                     && string.Equals(soundtrackUrl, mediaUrl, System.StringComparison.Ordinal))
@@ -121,15 +177,21 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                     return new TakeoverSoundtrackPlan(wire.Mode, TakeoverSoundtrackKind.YoutubeCached, cached, wire.Volume, null);
 
                 YoutubeVideoResolver.Prefetch(wire.Source);
-                TakeoverBootstrap.Log?.LogWarning(
-                    "[TakeoverSoundtrack] The configured soundtrack link is not cached yet; this takeover plays no soundtrack.");
+                TakeoverMediaNoticeHub.Report(wire.Source, TakeoverMediaProblem.YoutubeNotReady, TakeoverMediaRole.Soundtrack);
                 return default;
             }
 
-            return localClip != null
-                ? new TakeoverSoundtrackPlan(wire.Mode, TakeoverSoundtrackKind.LocalClip, string.Empty, wire.Volume, localClip)
-                : default;
+            if (localClip != null)
+                return new TakeoverSoundtrackPlan(wire.Mode, TakeoverSoundtrackKind.LocalClip, string.Empty, wire.Volume, localClip);
+            if (_refusal.IsSet && !_refusal.HostOwn
+                && string.Equals(_refusal.Source, wire.Source, System.StringComparison.Ordinal)
+                && string.Equals(_refusal.Hash, wire.Hash, System.StringComparison.Ordinal))
+                ReportRefusal();
+            return default;
         }
+
+        private static void ReportRefusal() =>
+            TakeoverMediaNoticeHub.Report(_refusal.Source, _refusal.Problem, TakeoverMediaRole.Soundtrack,
+                _refusal.Reason, _refusal.Setting);
     }
 }
-#endif

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using BepInEx;
 using BepInEx.Logging;
 using HarmonyLib;
@@ -13,37 +14,45 @@ namespace Y4NGZCompany.ShipSystems.Takeover
     /// The Monitor Takeover plugin: the quota milestone registry and its rewards, milestone unlock
     /// gating, the quota announcement ceremony, and the monitor takeover presentation.
     ///
-    /// <para><b>#614 task 3.1.</b> This type was created in #612 task 1.4 as a plain static entry
-    /// point called from <c>Y4NGZCompany.Plugin.Awake</c>, and extended in #613 task 2.1 to
-    /// publish the finale route policy. It is now the real <see cref="BepInPlugin"/> of its own
-    /// assembly, and <see cref="Awake"/> performs, in the same order, everything Contracted used
-    /// to perform on this feature's behalf: the quota registry's unconditional initialisation, the
-    /// unlock PatchAll under this feature's own Harmony owner, the route-policy publish, the
-    /// bootstrap call, and this feature's own quota tick — plus the lifecycle it never had: its own
-    /// host object, its own config file and its own log channel.</para>
+    /// <para><b>Startup.</b> This is the <see cref="BepInPlugin"/> of its own assembly, with its
+    /// own host object, config file and log channel. <see cref="Awake"/> runs the quota
+    /// registry's unconditional initialisation, the unlock PatchAll under this feature's own
+    /// Harmony owner, the bootstrap call, and this feature's own quota tick.</para>
     ///
-    /// <para><b>Namespace, not assembly.</b> Everything in this assembly keeps the
-    /// <c>Y4NGZCompany.*</c> namespaces it has always had. Only the assembly changed.</para>
+    /// <para><b>The forced route.</b> <see cref="Initialize"/> registers
+    /// <see cref="TakeoverRoutePolicy.Lock"/> as Core's finale route policy
+    /// (<c>IFinaleRoutePolicy</c>). It stays
+    /// inactive until a <c>[Quota N] ForceRoute</c> resolves at quota N's ceremony and then locks
+    /// routing to that moon until the crew lands there once. Ship Systems' terminal reads it
+    /// through Core's <c>FinaleRoutes</c> facade; the vanilla terminal reads it through
+    /// <see cref="QuotaProgressionUnlockPatches"/>, whose host-side route refusal enforces it
+    /// against every client and mod.</para>
     ///
-    /// <para><b>Progression is separate from presentation, and always was — this file is where
-    /// that becomes structural.</b> <see cref="Bootstrap.TakeoverBootstrap.Initialize"/> returns
+    /// <para><b>Namespace, not assembly.</b> A type's namespace here does not name its assembly:
+    /// the <c>Y4NGZCompany.*</c> types and the quota rollover types in
+    /// <c>Y4NGZCore.Modules.Quota</c> all ship in this assembly.</para>
+    ///
+    /// <para><b>Progression is separate from presentation.</b>
+    /// <see cref="Bootstrap.TakeoverBootstrap.Initialize"/> returns
     /// early on two conditions: the <c>Enabled</c> config toggle is false, or the asset bundle
     /// fails to load. Everything the crew is <em>owed</em> — milestone evaluation, credits and
-    /// reward grants, the store/suit unlock gate, the finale's route lock — is applied BEFORE that
-    /// call and outside the isolation, so it survives both. Only the presentation (the video, the
-    /// mumbles, the ceremony's monitor lease) lives behind the
+    /// reward grants, the store/suit/moon unlock gate, the quota deadline windows and the forced
+    /// route — is applied BEFORE that call and outside the isolation, so it survives both. Only the
+    /// presentation (the video, the mumbles, the ceremony's monitor lease) lives behind the
     /// bootstrap. Disabling presentation therefore disables presentation and nothing else.</para>
     /// </summary>
     [BepInPlugin(Guid, Name, Version)]
     // Hard: this assembly compiles against Y4NGZCore (the module contract layer, the monitor
     // arbiter and its bindings, the quota reward and unlock contracts, the HUD suppression
-    // registry, the UI theme substrate) and must load after it.
-    [BepInDependency("com.y4ngz.core", "1.0.10")]
+    // registry, the UI theme substrate) and must load after it. Milestone credits use the
+    // host credits reward provider introduced in Core 1.0.13. Core 1.0.14 routes this
+    // plugin's tick-registry warnings to its own logger.
+    [BepInDependency("com.y4ngz.core", "1.0.14")]
     //
     // ── NO dependency on com.y4ngz.company or com.y4ngz.company.shipsystems, and none may be
     //    added. ──────────────────────────────────────────────────────────────────────────────
     //
-    // The declared edge set among the six Y4NGZ GUIDs after this task is:
+    // The declared edge set among the six Y4NGZ GUIDs is:
     //
     //     Contracted  -> Core (hard), ShipSystems (soft), Atmosphere (soft), BloodFX (soft)
     //     ShipSystems -> Core (hard)
@@ -53,18 +62,20 @@ namespace Y4NGZCompany.ShipSystems.Takeover
     //     BloodFX     -> (none of ours)
     //
     // which is a DAG rooted at Core. Adding `Takeover -soft-> Contracted` would still be acyclic
-    // today, but it would put this plugin one edit away from the failure #613 shipped: Contracted
+    // today, but it would put this plugin one edit away from a fatal cycle: Contracted
     // declaring the mirror edge back is a two-node cycle, BepInEx 5 counts SOFT dependencies in
     // Chainloader.Start's topological sort, and a cycle there is Fatal — it does not skip the
     // offending plugin, it loads NOTHING in the profile. So the edge has to be earned, and it is
     // not: nothing this plugin does at Awake reads anything either of the other two publishes.
     //
     //   * Everything this Awake touches is Y4NGZCore state (ModuleLog, ModuleTickRegistry,
-    //     ModuleHandshakeService, the reward/unlock/route provider registries and the monitor
-    //     arbiter) plus this assembly's own types, and Core is a hard dependency of all three.
-    //   * The route policy this plugin publishes is CONSUMED by Ship Systems' terminal catalogue,
-    //     which is built in-lobby, seconds after every plugin's Awake — so the direction of that
-    //     seam wants Takeover early if anything, not late, and it is mediated by Core either way.
+    //     ModuleHandshakeService, the reward/unlock provider registries, the capability registry
+    //     the forced-route policy is registered into, and the monitor arbiter) plus this assembly's
+    //     own types, and Core is a hard dependency of all three.
+    //   * The forced-route policy this plugin registers is CONSUMED by Ship Systems'
+    //     terminal catalogue, which is built in-lobby, seconds after every plugin's Awake — so the
+    //     direction of that seam wants Takeover early if anything, not late, and it is mediated by
+    //     Core either way.
     //   * The monitor-wall registration (TakeoverMonitorOwnership.EnsureRegistered) publishes into
     //     Y4NGZCore's arbiter, which arbitrates by priority at lease time rather than by
     //     registration order. Ship Systems' banner claim and this plugin's ceremony claim resolve
@@ -95,31 +106,40 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         public const string Name = "Monitor Takeover";
 
         /// <summary>Plugin version.</summary>
-        public const string Version = "1.1.0";
+        public const string Version = "1.1.2";
 
         /// <summary>
         /// The wire-protocol revision this build of Monitor Takeover speaks, advertised through
         /// <see cref="Y4NGZCore.Modules.Net.ModuleHandshakeService"/>. A peer running Monitor
         /// Takeover at a different revision is refused with a message naming both.
         ///
-        /// <para><b>What it covers:</b> <c>QuotaUnlockAnnouncement</c>'s one message and its
-        /// payload layout, <c>QuotaProgressionRegistry</c>'s quota snapshot, and
-        /// <c>QuotaTakeoverDebugController</c>'s forced-quota message. There are no woven RPCs to
-        /// cover — this assembly declares no NetworkBehaviour at all.</para>
+        /// <para><b>What it covers:</b> <c>QuotaUnlockAnnouncement</c>'s reward screen
+        /// (<c>Y4NGZCompany.QuotaUnlockAnnouncement.v2</c>), <c>QuotaProgressionRegistry</c>'s
+        /// quota snapshot and its takeover payload (<c>Y4NGZCompany.QuotaTakeoverPayload.v3</c>),
+        /// <c>QuotaTakeoverDebugController</c>'s forced-quota message, and
+        /// <c>TakeoverRoutePolicy</c>'s quota period state
+        /// (<c>Y4NGZCompany.QuotaPeriodState.v1</c>). There are no woven RPCs to
+        /// cover — this assembly declares no NetworkBehaviour at all.
+        /// <c>Y4NGZCompany.QuotaStatus.v1</c> (the Employee File's quota facts) is additive: a
+        /// peer without it drops the unknown name, so it does not move the revision.</para>
         ///
         /// <para><b>When to bump it:</b> only when one of those payloads, or the host-authoritative
         /// meaning of one, changes such that a peer on the previous revision would misread it.
         /// <b>Not</b> for a <see cref="Version"/> change — bumping per release would make every
         /// patch refuse to play with itself.</para>
         ///
-        /// <para>Revision <c>1</c> is the split build, and stays <c>1</c> until a release
-        /// deliberately drops monolith compatibility. The monolith predates the handshake and
-        /// announces nothing, so a monolith peer is reported as "Monitor Takeover not installed"
-        /// rather than as a mismatch.</para>
+        /// <para>Revision <c>4</c> covers <c>QuotaUnlockAnnouncement.v2</c> (the quota, then the
+        /// reward screen's groups, lines and hidden counts as the host cut them),
+        /// <c>QuotaTakeoverPayload.v3</c> at format byte 2, which carries the quota name for the
+        /// reward screen's header, and <c>QuotaPeriodState.v1</c>. A revision-3 peer listens only
+        /// for <c>QuotaUnlockAnnouncement.v1</c>, which this build no longer sends, so it would
+        /// never show a reward screen; the handshake refuses that pairing. The monolith predates
+        /// the handshake and announces nothing, so a monolith peer is reported as "Monitor Takeover
+        /// not installed" rather than as a mismatch.</para>
         /// </summary>
-        public const int MonitorTakeoverProtocolRevision = 1;
+        public const int MonitorTakeoverProtocolRevision = 4;
 
-        /// <summary>The Harmony owner id, by its historical name. Kept for call sites that read it.</summary>
+        /// <summary>The Harmony owner id, an alias of <see cref="Guid"/> for call sites that read it.</summary>
         internal const string HarmonyId = Guid;
 
         /// <summary>
@@ -133,7 +153,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         /// <summary>
         /// The MonoBehaviour anything in this assembly should run a coroutine on. Never the plugin
         /// component itself: that lives on BepInEx's shared, externally destroyable manager
-        /// object, while this is our own. Same reasoning as Contracted's #393 note.
+        /// object, while this is our own. See the host comment in <see cref="Awake"/>.
         /// </summary>
         internal static MonoBehaviour CoroutineHost { get; private set; }
 
@@ -154,31 +174,25 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             Instance = this;
 
             // Bind only this plugin's own channel. Contracted binds Contracts and Bundy, Ship
-            // Systems binds ShipSystems/Store/Terminal. In the monolith all six were one source;
-            // now this one carries this plugin's BepInEx prefix with no edit at any call site.
+            // Systems binds ShipSystems/Store/Terminal. This one carries this plugin's BepInEx
+            // prefix with no edit at any call site.
             //
             // On a profile with neither of the other two installed, their channels are never bound
             // at all. That is why ModuleLog's accessors return a null-safe fallback rather than
             // null: nothing here writes to those channels, but a shared Core service reached from
             // here must not throw because a channel its other caller owns has no source.
             ModuleLog.Takeover = Logger;
-            ModuleTickRegistry.WarningSink = message => Logger.LogWarning(message);
 
             SplitAssemblyDiagnostics.Report(Logger);
 
-            // Import before the first Bind so BepInEx resolves migrated values, not defaults.
-            MonitorTakeoverConfigMigration.MigrateConfigSafely(Config, Logger);
+            // Migrate before the first Bind so BepInEx resolves migrated values, not defaults.
+            MonitorTakeoverConfigSchemaMigration.MigrateSafely(Config, Logger);
 
-            // #393: not on BepInEx's shared "BepInEx_Manager" object. With the BepInEx default
+            // Not on BepInEx's shared "BepInEx_Manager" object. With the BepInEx default
             // (Chainloader/HideManagerGameObject=false) that object is findable by name and any mod
             // doing Find-based cleanup can destroy it plus every plugin component on it. A
             // self-owned, hide-flagged host is unreachable by name, so our lifetime is ours alone.
-            var hostObject = new GameObject(HostObjectName)
-            {
-                hideFlags = HideFlags.HideAndDontSave,
-            };
-            UnityEngine.Object.DontDestroyOnLoad(hostObject);
-            _host = hostObject.AddComponent<MonitorTakeoverHost>();
+            _host = MonitorTakeoverHost.Create(HostObjectName);
             CoroutineHost = _host;
 
             // This assembly declares no NetworkBehaviour, ServerRpc, or ClientRpc types. Its
@@ -195,8 +209,8 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 MonitorTakeoverProtocolRevision,
                 Version);
 
-            // The importer ran before host creation and before any Bind. Contracted's migration
-            // continues to leave these sections alone because this plugin is their sole owner.
+            // The config migration ran before host creation and before any Bind. Contracted's
+            // migration leaves these sections alone because this plugin is their sole owner.
             _harmony = new Harmony(Guid);
 
             Initialize(Config, Logger, _harmony, InitializeModule);
@@ -206,6 +220,23 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             _host.Activate(_harmony, Logger);
 
             Logger.LogInfo($"{Name} v{Version} loaded.");
+
+            // Last statement: Core prints the receipt at the first scene load, once every plugin is loaded.
+            // OpenBodyCams and GeneralImprovements are reached by GUID without a BepInDependency.
+            LoadReceipt.Register(
+                this,
+                Logger,
+                "MonitorTakeover.Receipt",
+                ReceiptBundles,
+                "Zaggy1024.OpenBodyCams",
+                Core.Compat.GeneralImprovementsMonitors.PluginGuid);
+        }
+
+        // Asked once at print time; reads state and loads nothing.
+        private static IEnumerable<KeyValuePair<string, BundleState>> ReceiptBundles()
+        {
+            yield return new KeyValuePair<string, BundleState>(
+                "monitortakeover.lethalbundle", Bootstrap.TakeoverBootstrap.ReceiptState());
         }
 
         /// <summary>
@@ -226,7 +257,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         /// <c>Y4NGZMonitorTakeover_Host</c> is alive and still pumping. The quota registry would
         /// stop ticking, milestone unlocks would stop being enforced, and nothing would be written
         /// anywhere, because the loud message lives on
-        /// <see cref="MonitorTakeoverHost.OnDestroy"/>, which never ran.</para>
+        /// <see cref="PluginHost{THost}.OnDestroy"/>, which never ran.</para>
         ///
         /// <para><b>The three reachable branches, exactly.</b></para>
         /// <list type="number">
@@ -240,7 +271,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         /// activated. The second half is not hypothetical: <see cref="Awake"/> assigns
         /// <c>_host</c> before <c>ModuleHandshakeService.Publish</c> and before
         /// <see cref="Initialize"/>, so a throw in between leaves a live, unactivated host.
-        /// <see cref="MonitorTakeoverHost.OnDestroy"/> returns at its <c>!_activated</c> early-out
+        /// <see cref="PluginHost{THost}.OnDestroy"/> returns at its <c>!_activated</c> early-out
         /// in that state, so this branch is the only path that can unwind whatever the partial
         /// <c>Awake</c> managed to apply. <c>TearDown</c> tolerates a null Harmony, which is the
         /// shape a pre-<c>Activate</c> failure leaves behind.</description></item>
@@ -293,16 +324,14 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         /// <summary>
         /// Initialise Monitor Takeover.
         ///
-        /// <para>Still a separate method taking its collaborators as parameters, rather than
-        /// inlined into <see cref="Awake"/>: the call sequence and its isolation wording are
-        /// unchanged from the pre-split <c>Plugin.Awake</c>, so a bootstrap that throws is isolated
-        /// exactly as before, and keeping the signature keeps the method callable from an
-        /// off-engine harness.</para>
+        /// <para>A separate method taking its collaborators as parameters, rather than inlined
+        /// into <see cref="Awake"/>, so it stays callable from an off-engine harness; a bootstrap
+        /// that throws is contained by <paramref name="isolate"/>.</para>
         ///
-        /// <para><b>The order of the four blocks below is the acceptance criterion "disabling
-        /// presentation does not disable progression or rewards", written as code.</b> Blocks one
-        /// to three are unconditional and outside the isolation; only block four can return
-        /// early.</para>
+        /// <para><b>The order of the blocks below is the acceptance criterion "disabling
+        /// presentation does not disable progression or rewards", written as code.</b> Blocks
+        /// (1) and (2) and the tick registrations are unconditional and outside the presentation
+        /// isolation; only block (3) can return early.</para>
         /// </summary>
         internal static void Initialize(
             BepInEx.Configuration.ConfigFile config,
@@ -318,11 +347,16 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             harmony.PatchAll(typeof(QuotaRolloverPublisher));
             QuotaProgressionRegistry.Initialize(config, logger);
 
+            // Per-quota deadline windows and the forced route. Progression, not
+            // presentation, so they sit beside the registry and outside the bootstrap gate. Each is
+            // isolated so a game update that renames a patched method costs that feature alone.
+            isolate("Quota deadline windows", () => harmony.PatchAll(typeof(QuotaDeadlinePatch)));
+            isolate("Quota forced route", () => TakeoverRoutePolicy.Initialize(logger));
+
             // (2) UNLOCK GATING. StartOfRound.PositionSuitsOnRack plus the two Terminal purchase
             // methods. Applied under THIS plugin's Harmony owner and outside the isolation, because
             // a crew that has not unlocked an item must still be unable to buy it when the takeover
-            // is config-disabled or its bundle is missing. Moved here verbatim from Plugin.Awake,
-            // where it was already applied under ModuleHarmonyIds.MonitorTakeover.
+            // is config-disabled or its bundle is missing.
             harmony.PatchAll(typeof(QuotaProgressionUnlockPatches));
 
             // (3) PRESENTATION. Everything that can be turned off: the video, the mumbles, the
@@ -331,20 +365,30 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             // this line is behind that gate.
             isolate("Monitor Takeover", () => Bootstrap.TakeoverBootstrap.Initialize(config, logger, harmony));
 
-            // This plugin's per-frame subscriber, in the slot the pre-split ordered block gave it
-            // (ModuleTickOrder.QuotaProgression). Registered here rather than from the bootstrap so
-            // it is registered whether or not the bootstrap returned early on a disabled config
-            // toggle - which is what Plugin.Awake did, since it registered this unconditionally.
+            // This plugin's per-frame subscriber, in the ModuleTickOrder.QuotaProgression slot.
+            // Registered here rather than from the bootstrap so it is registered whether or not
+            // the bootstrap returned early on a disabled config toggle.
             //
-            // Owner is MonitorTakeover, not Contracted. It was Contracted's only because the code
-            // was in Contracted's assembly; leaving it there would mean Contracted's host dying
-            // strips this plugin's quota tick out of a pump this plugin's own live host is still
-            // driving, permanently and silently.
+            // Owner is MonitorTakeover: under another plugin's owner, that plugin's host dying
+            // would strip this plugin's quota tick out of a pump this plugin's own live host is
+            // still driving, permanently and silently.
             ModuleTickRegistry.RegisterTick(
                 ModuleHarmonyIds.MonitorTakeover,
                 ModuleTickOrder.QuotaProgression,
                 "QuotaProgressionRegistry",
                 QuotaProgressionRegistry.Tick);
+
+            // Empties the Employee File's quota facts when the crew is fired and on a local disconnect.
+            QuotaProgressionRegistry.SubscribeQuotaStatusClears();
+
+            // The forced route's host tick (landing release, the owed reroute, the quota
+            // period broadcast) and every peer's named-message latch. Same slot, registered after
+            // the registry so the registry's save-change reset has already run each frame.
+            ModuleTickRegistry.RegisterTick(
+                ModuleHarmonyIds.MonitorTakeover,
+                ModuleTickOrder.QuotaProgression,
+                "TakeoverRoutePolicy",
+                TakeoverRoutePolicy.Tick);
         }
 
         /// <summary>
@@ -365,91 +409,19 @@ namespace Y4NGZCompany.ShipSystems.Takeover
     }
 
     /// <summary>
-    /// Runtime host for the Monitor Takeover plugin: owns this plugin's per-frame tick pump and its
-    /// teardown.
-    ///
-    /// <para>#393: rides on the plugin's own hide-flagged, <c>DontDestroyOnLoad</c> GameObject
-    /// rather than BepInEx's shared manager object, which is discoverable by
-    /// <c>GameObject.Find("BepInEx_Manager")</c> and therefore destroyable by another mod's
-    /// cleanup. Losing this component stops the quota progression tick, and
-    /// <c>Harmony.UnpatchSelf</c> strips every patch this plugin applied — so an unexpected destroy
-    /// is logged loudly.</para>
+    /// Runtime host for the Monitor Takeover plugin: pumps the module tick registry and tears down
+    /// the <see cref="ModuleHarmonyIds.MonitorTakeover"/> owner. See <see cref="PluginHost{THost}"/>.
     /// </summary>
-    internal sealed class MonitorTakeoverHost : MonoBehaviour
+    internal sealed class MonitorTakeoverHost : PluginHost<MonitorTakeoverHost>
     {
-        private static bool _tornDown;
+        private const string PackageName = "Y4NGZMonitorTakeover";
 
-        private Harmony _harmony;
-        private ManualLogSource _log;
-        private bool _activated;
-        private bool _applicationQuitting;
+        protected override string Package => PackageName;
 
-        /// <summary>True once this plugin's shutdown sequence has run, from either owner.</summary>
-        internal static bool HasTornDown => _tornDown;
+        protected override string DestroyedEffect =>
+            "Quota progression and every Harmony patch this plugin applied are going down with it.";
 
-        /// <summary>
-        /// True once <see cref="Activate"/> has run — i.e. once <c>Awake</c> finished and this host
-        /// became responsible for the tick and the teardown.
-        ///
-        /// <para>Read by <see cref="MonitorTakeoverPlugin.OnDestroy"/>, which must distinguish "the
-        /// shared BepInEx manager object died under a running plugin" (this is true: leave
-        /// everything applied) from "Awake threw after creating the host but before activating it"
-        /// (this is false: nobody else will ever tear the partial state down, so the safety net
-        /// must). This host's own <c>OnDestroy</c> returns early in the second case, so without
-        /// this the teardown would be unreachable from either side.</para>
-        /// </summary>
-        internal bool IsActivated => _activated;
-
-        internal void Activate(Harmony harmony, ManualLogSource log)
-        {
-            _harmony = harmony;
-            _log = log;
-            _activated = true;
-        }
-
-        /// <summary>
-        /// Pumps <see cref="ModuleTickRegistry"/>. Three plugins now have a host and all three call
-        /// this; the registry runs every registered subscriber in <see cref="ModuleTickOrder"/>
-        /// regardless of which host's frame it was reached from, which is the whole reason the
-        /// ordering moved into Core in #612 task 1.4.
-        ///
-        /// <para><b>More than one host pumps it, so the pump is frame-scoped.</b>
-        /// <see cref="ModuleTickRegistry.Tick(int)"/> runs the list at most once per
-        /// <c>Time.frameCount</c>; whichever host's <c>LateUpdate</c> Unity reaches first that
-        /// frame does the work and the others return 0. Every host must still pump, because any one
-        /// of the three plugins can be the one that is not installed — and on a Core + Monitor
-        /// Takeover profile this is the ONLY host there is.</para>
-        /// </summary>
-        private void LateUpdate()
-        {
-            if (!_activated)
-                return;
-
-            ModuleTickRegistry.Tick(Time.frameCount);
-        }
-
-        private void OnApplicationQuit()
-        {
-            _applicationQuitting = true;
-        }
-
-        private void OnDestroy()
-        {
-            if (!_activated)
-                return;
-
-            if (!_applicationQuitting)
-            {
-                _log?.LogError(
-                    "[Y4NGZMonitorTakeover] Host destroyed outside application shutdown " +
-                    $"(frame={Time.frameCount}, host='{(gameObject != null ? gameObject.name : "<null>")}', " +
-                    $"scene='{(gameObject != null ? gameObject.scene.name : "<null>")}'). " +
-                    "Quota progression and every Harmony patch this plugin applied are going down " +
-                    "with it.");
-            }
-
-            TearDown(_harmony, _log);
-        }
+        protected override void TearDownPlugin(Harmony harmony, ManualLogSource log) => TearDown(harmony, log);
 
         /// <summary>
         /// Idempotent: the first caller (host or the plugin's safety-net OnDestroy) wins.
@@ -462,43 +434,30 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         /// process.</para>
         ///
         /// <para>One Harmony owner, one <c>UnpatchSelf</c>. Unpatching another plugin's id from
-        /// here is the exact failure the split's separate ids exist to make impossible.</para>
+        /// here is the exact failure separate ids exist to make impossible.</para>
         /// </summary>
         internal static void TearDown(Harmony harmony, ManualLogSource log)
         {
-            if (_tornDown)
+            if (!BeginTearDown())
                 return;
-            _tornDown = true;
+            Bootstrap.TakeoverHudSettingsRows.Shutdown();
 
             ModuleTickRegistry.RunTeardown(ModuleHarmonyIds.MonitorTakeover);
 
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
-            // #861: the takeover's audio decodes run on a TakeoverAudioLoader on this host's
+            // The takeover's audio decodes run on a TakeoverAudioLoader on this host's
             // object, which releases its own requests as the object goes. Shutdown also forgets
             // the selection and destroys the decoded clips, whichever object ran the loads.
             try
             {
                 TakeoverAudioOverrides.Reset("Monitor Takeover host shut down");
+                CRTStatic.ReleasePrePrimedAssets();
             }
             catch (Exception ex)
             {
                 log?.LogWarning($"Y4NGZMonitorTakeover shutdown warning: takeover audio reset failed: {ex.Message}");
             }
-#endif
 
-            if (harmony == null)
-                return;
-
-            try
-            {
-                harmony.UnpatchSelf();
-            }
-            catch (Exception ex)
-            {
-                log?.LogWarning(
-                    "Y4NGZMonitorTakeover shutdown warning: UnpatchSelf failed for Harmony id "
-                    + $"'{harmony.Id}': {ex.Message}");
-            }
+            UnpatchSelf(harmony, log, PackageName);
         }
     }
 }

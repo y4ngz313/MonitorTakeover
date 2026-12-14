@@ -6,7 +6,7 @@
 // host's SHA-256); this turns the accepted files into AudioClips and hands one decided set to
 // each quota takeover.
 //
-// #861 lifecycle, in one place:
+// Lifecycle, in one place:
 //   * A preparation runs when this peer learns a selection: the host when it builds the
 //     payload or soundtrack plan, a client when the payload or the soundtrack sidecar arrives.
 //     Each one re-verifies the files, evicts clips nothing selects any more, and starts the
@@ -22,7 +22,6 @@
 //
 // Quota takeovers only: nothing else in this assembly plays these clips.
 
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -51,8 +50,8 @@ namespace Y4NGZCompany.ShipSystems.Takeover
     }
 
     /// <summary>
-    /// The audio one takeover uses, decided once. Null or empty means the built-in layer plays
-    /// (alarm, voices) or no soundtrack file plays.
+    /// The audio one takeover uses, decided once. Null or empty means the built-in hijack sting
+    /// or the built-in voices play, or no soundtrack file plays.
     /// </summary>
     internal readonly struct TakeoverAudioSnapshot
     {
@@ -121,7 +120,9 @@ namespace Y4NGZCompany.ShipSystems.Takeover
 
         /// <summary>
         /// The payload's AlarmFile and VoiceFiles, as this peer accepts them. The receive
-        /// boundary for a client, and the host's own preparation after it publishes.
+        /// boundary for a client, and the host's own preparation after it publishes. Its
+        /// warnings name the payload's quota: this peer cannot tell whether the host used that
+        /// quota's own key or the [Audio] one.
         /// </summary>
         internal static void PreparePayload(MonoBehaviour owner, QuotaTakeoverPayload payload)
         {
@@ -131,13 +132,15 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             string root = QuotaProgressionRegistry.MediaDirectory;
 
             TakeoverAudioFileCheck alarm = TakeoverAudioPolicy.VerifyPublishedFile(
-                root, "AlarmFile", payload.AlarmAudioFile, payload.AlarmAudioHash);
+                root, QuotaAudioKeys.PublishedSetting(QuotaAudioKeys.AlarmKey, payload.Quota),
+                payload.AlarmAudioFile, payload.AlarmAudioHash);
             _alarm = TakeoverAudioOverrideFile.From(alarm);
             if (!alarm.Accepted && alarm.Status != TakeoverAudioFileStatus.Blank)
-                Warn(alarm.Describe("this player hears the built-in siren"));
+                Warn(alarm.Describe("this player hears the built-in hijack sting"));
 
             List<TakeoverAudioFileCheck> voices = TakeoverAudioPolicy.VerifyPublishedVoices(
-                root, payload.MumbleAudioFiles, payload.MumbleAudioHashes);
+                root, QuotaAudioKeys.PublishedSetting(QuotaAudioKeys.VoicesKey, payload.Quota),
+                payload.MumbleAudioFiles, payload.MumbleAudioHashes);
             _voices.Clear();
             for (int index = 0; index < voices.Count; index++)
                 if (voices[index].Accepted) _voices.Add(TakeoverAudioOverrideFile.From(voices[index]));
@@ -152,7 +155,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             if (_alarm.IsValid || voices.Count > 0)
             {
                 TakeoverBootstrap.Log?.LogInfo(
-                    $"[TakeoverAudioOverrides] Preparation {_generation}: AlarmFile {(_alarm.IsValid ? "'" + _alarm.Name + "'" : "built-in")}, "
+                    $"[TakeoverAudioOverrides] Preparation {_generation}: AlarmFile {(_alarm.IsValid ? "'" + _alarm.Name + "'" : "none (the built-in hijack sting)")}, "
                     + $"VoiceFiles {_voices.Count} of {voices.Count} accepted.");
             }
 
@@ -218,7 +221,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         internal static TakeoverAudioSnapshot Capture()
         {
             Pinned.Clear();
-            AudioClip alarm = Take(_alarm, "the built-in siren plays this takeover");
+            AudioClip alarm = Take(_alarm, "the built-in hijack sting plays this takeover");
 
             AudioClip[] voices = Array.Empty<AudioClip>();
             if (_voices.Count > 0)
@@ -486,7 +489,11 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             if (entry.State != TakeoverAudioLoadState.Loading) return;
             if (entry.Owner != null && entry.Routine != null)
             {
-                try { entry.Owner.StopCoroutine(entry.Routine); } catch { }
+                try { entry.Owner.StopCoroutine(entry.Routine); }
+                catch
+                {
+                    // Harmless: the entry is marked Cancelled below, so a routine left running stops at its IsCurrent check.
+                }
             }
             ReleaseRequest(entry, abort: true);
             entry.State = TakeoverAudioLoadState.Cancelled;
@@ -502,9 +509,17 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             if (request == null) return;
             if (abort)
             {
-                try { request.Abort(); } catch { }
+                try { request.Abort(); }
+                catch
+                {
+                    // A request that already finished has nothing to abort; Dispose below still frees it.
+                }
             }
-            try { request.Dispose(); } catch { }
+            try { request.Dispose(); }
+            catch
+            {
+                // A request whose native side is already gone has nothing left to free.
+            }
         }
 
         // ── Selection bookkeeping ─────────────────────────────────────────────
@@ -562,15 +577,16 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             }
         }
 
+        // A file's setting is its key, or its key followed by " for quota N".
         private static string FallbackFor(string setting)
         {
-            switch (setting)
-            {
-                case "AlarmFile": return "takeovers play the built-in siren";
-                case "VoiceFiles": return "takeovers play the other voice files, or the built-in voices when none is ready,";
-                case "Soundtrack": return "takeovers play no soundtrack";
-                default: return "takeovers play without it";
-            }
+            if (setting.StartsWith(QuotaAudioKeys.AlarmKey, StringComparison.Ordinal))
+                return "takeovers play the built-in hijack sting";
+            if (setting.StartsWith(QuotaAudioKeys.VoicesKey, StringComparison.Ordinal))
+                return "takeovers play the other voice files, or the built-in voices when none is ready,";
+            if (setting.StartsWith(QuotaAudioKeys.SoundtrackKey, StringComparison.Ordinal))
+                return "takeovers play no soundtrack";
+            return "takeovers play without it";
         }
 
         private static string PayloadKey(QuotaTakeoverPayload payload) =>
@@ -598,7 +614,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
     }
 
     /// <summary>
-    /// #861: runs the takeover audio loads started through one GameObject and ends them with
+    /// Runs the takeover audio loads started through one GameObject and ends them with
     /// it. OnDisable runs when this component is disabled, when its GameObject is deactivated,
     /// and before either is destroyed; Unity would stop the coroutines at the last two without
     /// resuming them, so OnDisable stops them itself and aborts and disposes their requests.
@@ -620,4 +636,3 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         }
     }
 }
-#endif

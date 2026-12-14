@@ -78,11 +78,8 @@ namespace Y4NGZCompany.Core
             // suits are re-hidden by the PositionSuitsOnRack postfix -> ApplyToRack.
             _repositioning = true;
             try { round.PositionSuitsOnRack(); }
-            // #612 task 1.4 (R2): ModuleLog.Takeover, not Plugin.Log. Plugin.Log is
-            // `internal static` on Y4NGZCompany.Plugin — Contracted's plugin type — and this
-            // file ships with Monitor Takeover, so the reference would not have survived the
-            // assembly boundary. Bound to the same source in the monolith (Plugin.Awake calls
-            // ModuleLog.BindAll before anything can log), so the line is unchanged today.
+            // ModuleLog.Takeover, not Plugin.Log: Plugin.Log is Contracted's plugin logger, and
+            // this file ships with Monitor Takeover, which binds the Takeover channel in its own Awake.
             catch (Exception ex) { Y4NGZCore.Diagnostics.ModuleLog.Takeover.LogWarning($"Quota progression suit rack refresh failed: {ex.Message}"); }
             finally { _repositioning = false; }
             ApplyToRack();
@@ -123,6 +120,7 @@ namespace Y4NGZCompany.Core
         /// the server only and refuses the route change outright; vanilla passes the debited
         /// credit total in the same RPC rather than debiting first, so nothing has to be
         /// refunded. Staying on the current moon is never refused, even if that moon is locked.
+        /// #1741: a forced route refuses every destination but its own the same way.
         /// </summary>
         [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.ChangeLevelServerRpc), new[] { typeof(int), typeof(int) })]
         [HarmonyPrefix]
@@ -131,6 +129,13 @@ namespace Y4NGZCompany.Core
             NetworkManager network = NetworkManager.Singleton;
             if (network == null || !network.IsServer) return true;
             if (__instance != null && __instance.currentLevelID == levelID) return true;
+            if (TakeoverRoutePolicy.Lock.ShouldBlockRouteAttempt(levelID))
+            {
+                Y4NGZCore.Diagnostics.ModuleLog.Takeover?.LogWarning(
+                    $"[QuotaProgression] Refused a route change to level {levelID}: the route is locked to "
+                    + $"'{TakeoverRoutePolicy.Lock.PlanetName}' until the crew lands there.");
+                return false;
+            }
             if (!TryGetLockedMoon(levelID, out string moonName, out int quota)) return true;
 
             Y4NGZCore.Diagnostics.ModuleLog.Takeover?.LogWarning(
@@ -151,6 +156,12 @@ namespace Y4NGZCompany.Core
             // #862: a route node carries the destination's level index. -1 is "no route" and
             // -2 is vanilla's "moons" catalogue sentinel; neither names a moon.
             if (node == null || node.buyRerouteToMoon < 0) return false;
+            // #1741: a forced route answers with the Company's order instead.
+            if (TakeoverRoutePolicy.Lock.ShouldBlockRouteAttempt(node.buyRerouteToMoon))
+            {
+                lockedText = $"\n\n{TakeoverRoutePolicy.Lock.GetRouteDenialText(node.buyRerouteToMoon)}\n\n";
+                return true;
+            }
             if (!TryGetLockedMoon(node.buyRerouteToMoon, out string moonName, out int quota)) return false;
             lockedText = quota > 0
                 ? $"\n\nRouting to {moonName} is not currently authorized.\nThe Company will open this route after quota {quota}.\n\n"
@@ -164,6 +175,9 @@ namespace Y4NGZCompany.Core
             quota = 0;
             SelectableLevel[] levels = StartOfRound.Instance?.levels;
             if (levels == null || routeIndex < 0 || routeIndex >= levels.Length || levels[routeIndex] == null) return false;
+            // #1741: the forced moon is always routable while it is the assigned route, even if a
+            // milestone still holds it back; refusing it too would leave the crew no route at all.
+            if (TakeoverRoutePolicy.Lock.IsActive && TakeoverRoutePolicy.Lock.LevelId == routeIndex) return false;
             string planetName = levels[routeIndex].PlanetName;
             if (QuotaProgressionRegistry.IsMoonUnlocked(planetName)) return false;
             moonName = QuotaProgressionRegistry.MoonKey(planetName);

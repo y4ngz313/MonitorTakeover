@@ -1,5 +1,4 @@
-﻿#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
-using Y4NGZCore.Modules.Quota;
+﻿using Y4NGZCore.Modules.Quota;
 using System;
 using Unity.Collections;
 using Unity.Netcode;
@@ -36,22 +35,54 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 ?? owner.AddComponent<QuotaTakeoverDebugController>();
         }
 
-        internal static Y4NGZCompany.Core.ForcedQuotaCompletionResult ForceCompletedQuota(int completedQuota)
+        /// <summary>
+        /// Every result carries a short player-readable <paramref name="reason"/>, so
+        /// the DebugTools control can say why nothing happened instead of a bare Unavailable.
+        /// </summary>
+        internal static Y4NGZCompany.Core.ForcedQuotaCompletionResult ForceCompletedQuota(int completedQuota, out string reason)
         {
             if (completedQuota < 1 || completedQuota > 99)
+            {
+                reason = "Enter a completed quota from 1 to 99.";
                 return Y4NGZCompany.Core.ForcedQuotaCompletionResult.InvalidQuota;
+            }
+            // This controller is attached even when the presentation never started, and
+            // forcing a quota there would change the quota count for nothing; it touches no state.
+            if (!TakeoverBootstrap.PresentationActive)
+            {
+                reason = TakeoverBootstrap.PresentationUnavailableReason;
+                return Y4NGZCompany.Core.ForcedQuotaCompletionResult.Unavailable;
+            }
 
             QuotaTakeoverDebugController controller = _instance;
-            NetworkManager network = NetworkManager.Singleton;
-            if (controller == null || network == null || !network.IsListening)
-                return Y4NGZCompany.Core.ForcedQuotaCompletionResult.Unavailable;
-            if (!network.IsServer)
-                return Y4NGZCompany.Core.ForcedQuotaCompletionResult.HostOnly;
-            if (StartOfRound.Instance == null || TimeOfDay.Instance == null)
-                return Y4NGZCompany.Core.ForcedQuotaCompletionResult.NotInRound;
-            if (TakeoverManager.IsActive
-                || QuotaTakeoverHandoff.QuotaJustCompleted)
+            if (controller == null)
             {
+                reason = "The forced-quota debug controller is not attached.";
+                return Y4NGZCompany.Core.ForcedQuotaCompletionResult.Unavailable;
+            }
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || !network.IsListening)
+            {
+                reason = "No game is running; host a lobby first.";
+                return Y4NGZCompany.Core.ForcedQuotaCompletionResult.Unavailable;
+            }
+            if (!network.IsServer)
+            {
+                reason = "Only the host can force a completed quota.";
+                return Y4NGZCompany.Core.ForcedQuotaCompletionResult.HostOnly;
+            }
+            if (StartOfRound.Instance == null || TimeOfDay.Instance == null)
+            {
+                reason = "The ship is not loaded yet.";
+                return Y4NGZCompany.Core.ForcedQuotaCompletionResult.NotInRound;
+            }
+            if (TakeoverManager.IsActive
+                || QuotaTakeoverHandoff.QuotaJustCompleted
+                || QuotaPresentationGate.HasCeremonyOnlyPending)
+            {
+                reason = TakeoverManager.IsActive
+                    ? "A monitor takeover is running."
+                    : "A quota takeover or rewards ceremony is already waiting for orbit.";
                 return Y4NGZCompany.Core.ForcedQuotaCompletionResult.Busy;
             }
 
@@ -64,12 +95,18 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             // overtime bonus, and terminal credits are intentionally left untouched.
             TimeOfDay.Instance.timesFulfilledQuota = completedQuota;
             Y4NGZCompany.Core.QuotaProgressionRegistry.OnQuotaCompleted();
-            controller.ApplyForcedCompletion(sequence, completedQuota, startImmediately);
+            bool takeover = Y4NGZCompany.Core.QuotaProgressionRegistry.ShouldPlayTakeover(completedQuota);
+            // Clients hear about the completion before the host applies it, because a
+            // quota with its takeover off runs the ceremony during the apply: the replay tag
+            // must already be on every client when that announcement arrives.
             controller.SendForcedCompletion(sequence, completedQuota, startImmediately);
+            controller.ApplyForcedCompletion(sequence, completedQuota, startImmediately);
 
-            TakeoverBootstrap.Log.LogInfo(
-                $"[QuotaDebug] Forced completed quota {completedQuota}; "
-                + (startImmediately ? "starting takeover now." : "queued until the next stable orbit."));
+            string what = takeover ? "takeover" : "ceremony, if any (its Mode has no takeover),";
+            reason = startImmediately
+                ? $"Quota {completedQuota} {what} started."
+                : $"Quota {completedQuota} {what} queued until the ship next reaches orbit.";
+            TakeoverBootstrap.Log.LogInfo($"[QuotaDebug] Forced completed quota {completedQuota}; {reason}");
 
             return startImmediately
                 ? Y4NGZCompany.Core.ForcedQuotaCompletionResult.StartedImmediately
@@ -138,7 +175,8 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             }
 
             // Repeat only the queued state. Existing peers ignore the sequence;
-            // a late joiner receives it before the ship next reaches orbit.
+            // a late joiner receives it before the ship next reaches orbit. Its takeover
+            // decision comes separately, on connect and again at the host's orbit step.
             _nextQueuedBroadcastAt = Time.realtimeSinceStartup + 2f;
             SendForcedCompletion(
                 _lastAppliedSequence,
@@ -181,7 +219,10 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                     _registeredNetworkManager.CustomMessagingManager
                         .UnregisterNamedMessageHandler(ForceQuotaMessage);
                 }
-                catch { }
+                catch
+                {
+                    // Expected when the manager is already shutting down or the handler never registered.
+                }
             }
 
             _registeredNetworkManager = null;
@@ -218,18 +259,27 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         {
             if (sequence <= _lastAppliedSequence || completedQuota < 1 || completedQuota > 99)
                 return;
+            // A peer whose presentation is off runs no forced takeover and leaves its quota
+            // state alone.
+            if (!TakeoverBootstrap.PresentationActive)
+                return;
             _lastAppliedSequence = sequence;
 
             if (TimeOfDay.Instance != null)
                 TimeOfDay.Instance.timesFulfilledQuota = completedQuota;
 
             QuotaUnlockAnnouncement.PrepareDebugReplay(completedQuota);
-            QuotaTakeoverHandoff.QuotaJustCompleted = true;
+            // The same per-quota arming a real rollover does. The host owes either a
+            // takeover or a ceremony-only step at orbit; a client always arms and, unless the
+            // host's decision for this completion has arrived, waits at orbit for it.
+            NetworkManager network = NetworkManager.Singleton;
+            bool isHost = network != null && network.IsServer;
+            bool owesOrbitStep = Patches.ArmQuotaPresentation(completedQuota, "debug") || isHost;
 
-            _takeoverQueuedUntilOrbit = !startImmediately;
-            _queuedCompletedQuota = startImmediately ? 0 : completedQuota;
+            _takeoverQueuedUntilOrbit = !startImmediately && owesOrbitStep;
+            _queuedCompletedQuota = _takeoverQueuedUntilOrbit ? completedQuota : 0;
             _nextQueuedBroadcastAt = Time.realtimeSinceStartup + 2f;
-            if (startImmediately)
+            if (startImmediately && owesOrbitStep)
             {
                 if (!Patches.TryStartPendingTakeover(
                         skipOrbitDelay: true,
@@ -239,4 +289,3 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         }
     }
 }
-#endif

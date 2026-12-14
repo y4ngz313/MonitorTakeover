@@ -1,4 +1,4 @@
-// TakeoverMediaPlanResolver.cs — #662. The peer-side half of the per-monitor
+// TakeoverMediaPlanResolver.cs — The peer-side half of the per-monitor
 // media plan: turning the host's published pool into playable local paths on
 // THIS machine.
 //
@@ -10,7 +10,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using Y4NGZCompany.Bootstrap;
 using Y4NGZCompany.Core;
 
 namespace Y4NGZCompany.ShipSystems.Takeover
@@ -44,12 +43,9 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         /// </summary>
         internal bool Active => Sources != null && Sources.Count > 1;
 
-        /// <summary>Number of sources beyond the primary, i.e. how many extra players to open.</summary>
-        internal int ExtraSourceCount => Active ? Sources.Count - 1 : 0;
-
         /// <summary>
         /// Resolves the host's published plan against this machine. Returns an inactive plan
-        /// whenever the toggle is off, the host published nothing, or fewer than two entries
+        /// whenever MediaPerMonitor is blank, the host published nothing, or fewer than two entries
         /// survive resolution — every one of which means "run the single-source takeover".
         /// </summary>
         internal static TakeoverMediaPlan Resolve()
@@ -58,31 +54,22 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             if (!wire.HasMultipleSources) return default;
 
             var sources = new List<string>();
-            var dropped = new List<string>();
             for (int index = 0; index < wire.Pool.Length; index++)
             {
                 string entry = wire.Pool[index];
                 string hash = wire.Hashes != null && index < wire.Hashes.Length
                     ? wire.Hashes[index]
                     : string.Empty;
-                if (QuotaProgressionRegistry.TryResolveMediaFile(entry, hash, out string path)
-                    && !sources.Contains(path, StringComparer.OrdinalIgnoreCase))
+                if (QuotaProgressionRegistry.TryResolveTakeoverMedia(entry, hash, TakeoverMediaSource.Host,
+                        out string path, out TakeoverMediaProblem problem, out string reason))
                 {
-                    sources.Add(path);
+                    if (!sources.Contains(path, StringComparer.OrdinalIgnoreCase))
+                        sources.Add(path);
                     continue;
                 }
-                dropped.Add(entry);
-            }
-
-            // One aggregate line, not one per entry: a peer missing a whole modpack's worth of
-            // pool files would otherwise turn the log into the failure.
-            if (dropped.Count > 0)
-            {
-                TakeoverBootstrap.Log.LogWarning(
-                    $"[TakeoverManager] Per-monitor media: {dropped.Count} of {wire.Pool.Length} pool "
-                    + "entries are missing on this player, do not match the host copy, or are not cached "
-                    + $"yet ({string.Join(", ", dropped.ToArray())}); this player shows the {sources.Count} "
-                    + "source(s) it has.");
+                // One notice per entry and problem per connection, so a peer missing many pool
+                // files logs each once.
+                TakeoverMediaNoticeHub.Report(entry, problem, TakeoverMediaRole.MonitorEntry, reason);
             }
 
             if (sources.Count < 2) return default;

@@ -1,57 +1,56 @@
 ﻿// Patches.cs — LGUMonitorTakeover
 //
 // Rollover detection (two legs, one handler, one dedup):
-//   1a. QuotaRolloverFinalized subscriber → the host-authoritative leg. NOT a Harmony patch
-//       since #612 task 1.4: the takeover used to postfix TimeOfDay.SetNewProfitQuota at
-//       Priority.Normal, which made two independent host detectors on the one method that
-//       QuotaRolloverPublisher already publishes from.
-//   1b. TimeOfDay.SyncNewProfitQuotaClientRpc postfix → every peer. Deliberately still a
-//       patch: the Core event is host-only and not networked, so this is the only thing
+//   1a. QuotaRolloverFinalized subscriber → the host-authoritative leg. An event
+//       subscription, not a patch, so the publisher is the only detector on
+//       TimeOfDay.SetNewProfitQuota.
+//   1b. TimeOfDay.SyncNewProfitQuotaClientRpc postfix → every peer. A patch, because the
+//       rollover event is host-only and not networked, so this is the only thing
 //       giving a client the takeover flag at all.
 //
-// Harmony patches:
-//   2. StartOfRound.SetShipReadyToLand → trigger takeover if a flag is set
+// Harmony patches (1b included), applied by TakeoverBootstrap only when the takeover is
+// enabled and its bundle loaded:
+//   2. StartOfRound.SetShipReadyToLand → trigger takeover if a flag is set, or (host)
+//      run the rewards ceremony of a quota whose takeover is turned off; (client) a
+//      takeover starts only on the host's decision for it, waiting at orbit until it arrives
 //   3. GameNetworkManager.Disconnect, StartOfRound.ShipLeave, ShipLeaveAutomatically
 //      → emergency safety restore so HUD/lights are never permanently broken
+//   4. GameNetworkManager.ResetSavedGameValues → every peer: reset the rollover dedup and
+//      presentation gate, restore any takeover, release monitor leases, drop a queued
+//      debug completion
 
+using System;
 using Y4NGZCore.Modules.Quota;
 using HarmonyLib;
+using Unity.Netcode;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core;
 
 namespace Y4NGZCompany.ShipSystems.Takeover
 {
     internal static class Patches
     {
-        // ── Leg 1a: Quota completion — host-authoritative, via the Core event ──
+        // ── Leg 1a: Quota completion — host-authoritative, via the rollover event ──
         //
-        // #612 task 1.4 item (a): this used to be a second Harmony postfix on
-        // TimeOfDay.SetNewProfitQuota at Priority.Normal, sitting on the same method as
-        // QuotaRolloverPublisher's postfix at -10. Two independent detectors on one method,
-        // one of which exists precisely to be *the* host-authoritative rollover signal, is a
-        // duplicate the split must not carry forward. #629 moved the publisher into this
-        // assembly, but this handler remains a subscriber rather than becoming another patch:
-        // one plugin still owns exactly one detector on the vanilla method.
-        //
-        // The host leg is now a subscriber to that one event. What this buys and what it costs:
+        // QuotaRolloverPublisher's postfix is the one detector on TimeOfDay.SetNewProfitQuota;
+        // this handler subscribes to the event it publishes rather than patching the method a
+        // second time. What this buys and what it costs:
         //
         //   * Position. The event publishes below Priority.Last, i.e. after the quota-overhaul
-        //     rewrite in MoonContractPatches. The old postfix ran at Normal, before it. Nothing
-        //     downstream of here reads the quota target — the flags are consumed much later at
-        //     SetShipReadyToLand — so the move is a strict improvement in what the arming
-        //     decision can see, and changes nothing it did see.
+        //     rewrite in MoonContractPatches. Nothing downstream of here reads the quota
+        //     target — the flags are consumed much later at SetShipReadyToLand.
         //
         //   * Gating. The publisher bails only on a listening non-server, so it runs on the
         //     server and on a process whose
         //     NetworkManager is absent or not listening. SetNewProfitQuota is itself
-        //     server-only, so the set of machines this leg runs on is unchanged.
+        //     server-only.
         //
         //   * Redundancy on the host. On any listening host the loopback of
         //     SyncNewProfitQuotaClientRpc (leg 1b) claims the dedup key while SetNewProfitQuota
-        //     is still on the stack, so this leg was already a suppressed duplicate there
-        //     before the convergence and still is.
+        //     is still on the stack, so this leg is a suppressed duplicate there.
         //
-        //   * The one behavioural coupling introduced, stated correctly. The publisher latches
+        //   * The one behavioural coupling, stated correctly. The publisher latches
         //     on CompletedQuotaCount and refuses a count it has already published. If it ever
         //     suppresses, this leg does not run.
         //
@@ -61,14 +60,11 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         //     does in a lobby. A genuinely non-listening process is the main menu or the
         //     off-engine harness, and neither rolls a quota over.
         //
-        //     What does NOT cover it — and an earlier version of this comment claimed it did —
-        //     is the latch reset. QuotaRolloverNotifications.ResetRunState() is called from one
-        //     place, QuotaProgressionRegistry.cs:435, inside a Tick that hard-returns at
-        //     QuotaProgressionRegistry.cs:413 when the NetworkManager is null, not listening,
-        //     or has no CustomMessagingManager. The reset is therefore unreachable in precisely
-        //     the non-listening state it was supposed to protect. Registering that tick
-        //     unconditionally (Plugin.cs) is still right — it is what keeps a config-disabled
-        //     module ticking as it did pre-split — but it buys nothing here.
+        //     The latch reset does not cover it. QuotaRolloverNotifications.ResetRunState() is
+        //     called from QuotaProgressionRegistry.Tick on a save-identity change, which returns
+        //     when the NetworkManager is null, not listening, or has no CustomMessagingManager,
+        //     and from QuotaRolloverPublisher.AfterResetShip, which only a lobby's firing
+        //     sequence reaches. Neither reaches a non-listening process.
         //
         // Leg 1b below is NOT converged and must not be: QuotaRolloverFinalized is host-only
         // and not networked, so it is the only thing that gives a non-host peer any of this
@@ -82,9 +78,8 @@ namespace Y4NGZCompany.ShipSystems.Takeover
 
         /// <summary>
         /// Subscribe the host leg to the single quota-rollover event. Idempotent, and called
-        /// from <c>TakeoverBootstrap.Initialize</c> only when the takeover is actually enabled
-        /// — matching the old patch, which was applied from the same place under the same
-        /// condition.
+        /// from <c>TakeoverBootstrap.Initialize</c> only when the takeover is enabled and its
+        /// bundle loaded, so a config-disabled takeover arms nothing.
         /// </summary>
         internal static void EnsureRolloverSubscription()
         {
@@ -113,16 +108,27 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         // QuotaRolloverDedup for why one rollover fires two hooks on the host.
         private static readonly QuotaRolloverDedup RolloverDedup = new QuotaRolloverDedup();
 
-        internal static void ResetQuotaRolloverGuard() => RolloverDedup.Reset();
+        internal static void ResetQuotaRolloverGuard()
+        {
+            RolloverDedup.Reset();
+            // Before any ForceRestore on the same path, so a disconnect or a save reset
+            // never fires the ceremony point of a takeover it is tearing down.
+            QuotaPresentationGate.Reset();
+            // The fired-crew reset of the registry's recorded payload and ceremony points
+            // is QuotaRolloverPublisher's ResetShip hook, which runs whether or not the
+            // presentation does; a new lobby or save gets them from the registry's own Tick.
+        }
 
         private static void HandleQuotaRollover(string source)
         {
             string key;
+            int completedQuota = -1;
             try
             {
+                completedQuota = TimeOfDay.Instance != null ? TimeOfDay.Instance.timesFulfilledQuota : -1;
                 key = QuotaRolloverDedup.BuildKey(
-                    GameNetworkManager.Instance?.currentSaveFileName,
-                    TimeOfDay.Instance != null ? TimeOfDay.Instance.timesFulfilledQuota : -1);
+                    Y4NGZCore.Saves.SaveFiles.CurrentSaveName(),
+                    completedQuota);
             }
             catch (System.Exception ex)
             {
@@ -139,8 +145,36 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 return;
             }
 
-            QuotaTakeoverHandoff.QuotaJustCompleted = true;
-            TakeoverBootstrap.Log.LogInfo($"[LGUMonitorTakeover] Quota fulfilled ({source}) — takeover queued.");
+            ArmQuotaPresentation(completedQuota, source);
+        }
+
+        /// <summary>
+        /// Arms the takeover for one completed quota, shared by both rollover legs and the
+        /// debug completion. Host: from the decision in its payload for that quota
+        /// (<see cref="QuotaProgressionRegistry.ShouldPlayTakeover"/>); false arms nothing and
+        /// owes the rewards ceremony at orbit instead; a leg that runs before the registry builds
+        /// this rollover's payload arms from the previous one, and the registry's decision then
+        /// moves the gate to match. Client: always armed provisionally, because a payload it
+        /// already holds may predate this completion; only the host's decision received after
+        /// the arm confirms or clears it (<see cref="OnClientTakeoverDecision"/>).
+        /// Returns whether the takeover flag is armed.
+        /// </summary>
+        internal static bool ArmQuotaPresentation(int completedQuota, string source)
+        {
+            int quota = Math.Max(0, completedQuota);
+            NetworkManager network = NetworkManager.Singleton;
+            bool isHost = network != null && network.IsServer;
+            bool playTakeover = !isHost || QuotaProgressionRegistry.ShouldPlayTakeover(quota);
+            if (QuotaPresentationGate.Arm(quota, playTakeover, isHost))
+            {
+                TakeoverBootstrap.Log.LogInfo($"[LGUMonitorTakeover] Quota fulfilled ({source}) — takeover queued.");
+                return true;
+            }
+
+            TakeoverBootstrap.Log.LogInfo(
+                $"[LGUMonitorTakeover] Quota {quota} fulfilled ({source}) — its Mode has no takeover; "
+                + "its ceremony, if any, runs at orbit.");
+            return false;
         }
 
         // ── Patch 2: Orbit return → launch takeover ───────────────────────────
@@ -152,15 +186,8 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         [HarmonyPostfix]
         static void OnSetShipReadyToLand(StartOfRound __instance)
         {
-            if (TakeoverBootstrap.CfgDumpMonitorHierarchyOnOrbit?.Value == true)
-            {
-                MonitorDebugger.DumpAll();
-            }
-
             bool debugForce = false;
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
             debugForce = QuotaTakeoverDebugController.ConsumeQueuedSkipOrbitDelay();
-#endif
             bool started = TryStartPendingTakeover(
                 skipOrbitDelay: debugForce,
                 debugForced: debugForce);
@@ -168,21 +195,139 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                 QuotaUnlockAnnouncement.ClearDebugReplay();
         }
 
+        /// <summary>
+        /// The orbit step. Returns whether it started, ran or (client) is waiting on a quota
+        /// presentation step; false only when nothing was owed or the takeover could not start.
+        /// </summary>
         internal static bool TryStartPendingTakeover(
             bool skipOrbitDelay = false,
             bool debugForced = false)
         {
-            if (!QuotaTakeoverHandoff.QuotaJustCompleted)
-                return false;
-            QuotaTakeoverHandoff.QuotaJustCompleted = false;
+            NetworkManager network = NetworkManager.Singleton;
+            bool isHost = network != null && network.IsServer;
 
+            int currentQuota = TimeOfDay.Instance != null ? Math.Max(0, TimeOfDay.Instance.timesFulfilledQuota) : 0;
+
+            // The host starts or skips only on a decision recorded for the quota it owes.
+            // The rollover recorded it; when no payload holds one (that publish was refused), the
+            // registry decides now, records and sends it, and the gate moves to match before the
+            // two branches below read it.
+            if (isHost && QuotaPresentationGate.TryGetHostPending(currentQuota, out int pendingQuota))
+                QuotaProgressionRegistry.EnsureHostDecision(pendingQuota);
+
+            // A quota whose takeover is off gets its ceremony here, at orbit, where the
+            // takeover would have started. Both SetShipReadyToLand and the debug control reach it.
+            if (isHost && QuotaPresentationGate.TryTakeCeremonyOnly(out int ceremonyQuota))
+            {
+                RunHostCeremonyOnly(ceremonyQuota);
+                return true;
+            }
+
+            if (!QuotaPresentationGate.TryTakeArmed(currentQuota, out int quota, out bool hostConfirmed))
+                return false;
+
+            // The host acts on the gate, which already holds the decision its payload
+            // recorded for this quota; it never re-reads config here. A client starts only on the
+            // host's decision for this completion received since it armed. Without one it waits:
+            // the host's own orbit step re-sends that decision, and OnClientTakeoverDecision acts
+            // on it.
+            if (!isHost && !hostConfirmed)
+            {
+                QuotaPresentationGate.AwaitDecision(quota, skipOrbitDelay);
+                TakeoverBootstrap.Log.LogInfo(
+                    $"[LGUMonitorTakeover] Quota {quota}: waiting for the host's takeover decision before starting.");
+                return true;
+            }
+
+            // The takeover's end reaches the reward screen and the ceremony point only through
+            // QuotaUnlockAnnouncement's OnTakeoverEnded subscription, and a client receives the host's
+            // screen through its named-message handler. It is created at plugin load and can be destroyed
+            // before the first takeover, so each takeover start ensures it, as it ensures the manager.
             TakeoverManager.EnsureInstance();
+            QuotaUnlockAnnouncement.EnsureInstance();
             if (TakeoverManager.Instance == null)
                 return false;
 
+            if (isHost)
+                QuotaPresentationGate.OnHostTakeoverStarted(quota);
             TakeoverBootstrap.Log.LogInfo("[LGUMonitorTakeover] Starting takeover coroutine.");
             TakeoverManager.Instance.BeginTakeover(skipOrbitDelay);
             return true;
+        }
+
+        /// <summary>
+        /// Host, at orbit, for a completed quota whose takeover is off. Re-sends the
+        /// payload as a takeover start would (late joiners get the v3 state), then runs the
+        /// rewards ceremony and its ceremony point through the path a takeover's end uses. No
+        /// takeover starts.
+        /// </summary>
+        private static void RunHostCeremonyOnly(int quota)
+        {
+            TakeoverBootstrap.Log.LogInfo(
+                $"[LGUMonitorTakeover] Quota {quota}'s Mode has no takeover; running its ceremony, if any, without a takeover.");
+            QuotaProgressionRegistry.PrepareHostCeremonyPayload();
+            QuotaUnlockAnnouncement.RunHostCeremony(quota);
+        }
+
+        /// <summary>
+        /// Client, for every host payload (the rollover, a debug completion, the host's
+        /// orbit step, the late-join replay): the host's takeover decision for that completed
+        /// quota. It confirms or clears an arm still held for that quota. A takeover waiting at
+        /// orbit for it starts on a true and is dropped on a false. The wait lasts only while the
+        /// host can still be presenting that quota: it is dropped by the host's ceremony
+        /// announcement and when the ship next leaves, and a decision that lands after the ship
+        /// left orbit is dropped too.
+        /// </summary>
+        internal static void OnClientTakeoverDecision(int quota, bool playTakeover)
+        {
+            // A client receives the host's reward screen only through QuotaUnlockAnnouncement's
+            // named-message handler. Every host payload reaches this entry first (the rollover, the
+            // host's orbit-step re-send just before a no-takeover quota's screen, the late-join
+            // replay), so a lost object is recreated here; with the presentation off nothing is created.
+            if (TakeoverBootstrap.PresentationActive)
+                QuotaUnlockAnnouncement.EnsureInstance();
+
+            if (QuotaPresentationGate.OnPayloadDecision(quota, playTakeover))
+            {
+                TakeoverBootstrap.Log?.LogInfo(
+                    $"[LGUMonitorTakeover] The host skips the quota {quota} takeover (its Mode has no takeover); "
+                    + "its ceremony, if any, shows at orbit instead.");
+            }
+            if (!QuotaPresentationGate.TryTakeAwaiting(quota, out bool skipOrbitDelay))
+                return;
+
+            StartOfRound round = StartOfRound.Instance;
+            if (!playTakeover || round == null || !round.inShipPhase)
+            {
+                TakeoverBootstrap.Log?.LogInfo(playTakeover
+                    ? $"[LGUMonitorTakeover] Quota {quota}: the host's takeover decision arrived after the ship left orbit; no takeover."
+                    : $"[LGUMonitorTakeover] Quota {quota} takeover skipped: the host's Mode for it has no takeover.");
+                return;
+            }
+
+            TakeoverManager.EnsureInstance();
+            if (TakeoverManager.Instance == null)
+                return;
+            TakeoverBootstrap.Log?.LogInfo(
+                $"[LGUMonitorTakeover] Quota {quota}: the host's takeover decision arrived; starting takeover coroutine.");
+            TakeoverManager.Instance.BeginTakeover(skipOrbitDelay);
+        }
+
+        /// <summary>
+        /// Called when a running takeover ends without reaching
+        /// <see cref="TakeoverManager.OnTakeoverEnded"/>: from <see cref="TakeoverManager.ForceRestore"/>
+        /// and from the sequence's bail when the ship left orbit during the start delay. A quota
+        /// takeover the host started still owes its ceremony point, once, so a ForceRoute still
+        /// activates; disconnect and save reset clear the gate first, so they owe nothing.
+        /// </summary>
+        internal static void OnTakeoverAbandoned()
+        {
+            if (!QuotaPresentationGate.TryTakeHostTakeover(out int quota))
+                return;
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || !network.IsServer)
+                return;
+            QuotaProgressionRegistry.RaiseHostCeremonyPoint(quota);
         }
 
         // ── Safety patches: restore state on disconnect / premature ship leave ─
@@ -195,23 +340,24 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         {
             ResetQuotaRolloverGuard();
             TakeoverManager.Instance?.ForceRestore("disconnect");
-            // #610: ForceRestore releases the wall through the active flag, but only if a
+            QuotaUnlockAnnouncement.ResetForDisconnect();
+            // ForceRestore releases the wall through the active flag, but only if a
             // takeover was running and only for leases whose handles this manager still holds.
             // A disconnect ends every presentation regardless, so sweep by owner too.
             TakeoverMonitorOwnership.ResetForNewSession("disconnect");
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
             QuotaTakeoverDebugController.ResetPending();
-            // #861: after ForceRestore released the takeover's captured clips. Aborts and
+            // After ForceRestore released the takeover's captured clips. Aborts and
             // disposes every in-flight audio load and forgets this session's selection, whether
             // or not a takeover manager exists.
             TakeoverAudioOverrides.Reset("disconnect");
-#endif
         }
 
         [HarmonyPatch(typeof(StartOfRound), "ShipLeave")]
         [HarmonyPostfix]
         static void OnShipLeave()
         {
+            // A client's orbit wait belongs to the orbit the ship just left.
+            QuotaPresentationGate.DropAwaiting();
             TakeoverManager.Instance?.ForceRestore("ShipLeave");
         }
 
@@ -219,6 +365,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         [HarmonyPostfix]
         static void OnShipLeaveAutomatically()
         {
+            QuotaPresentationGate.DropAwaiting();
             TakeoverManager.Instance?.ForceRestore("ShipLeaveAutomatically");
         }
 
@@ -227,16 +374,15 @@ namespace Y4NGZCompany.ShipSystems.Takeover
         static void OnResetSavedGameValues()
         {
             ResetQuotaRolloverGuard();
-            // #610: clear the takeover's own state BEFORE sweeping the leases, the same order
+            // Clear the takeover's own state BEFORE sweeping the leases, the same order
             // OnDisconnect uses. The active flag is edge-triggered: sweeping first would drop
             // the wall lease while the flag stayed true, so the eventual `= false` would be a
             // no-op edge and nothing would ever re-claim. ForceRestore is a no-op when no
             // takeover is running.
             TakeoverManager.Instance?.ForceRestore("reset saved game values");
+            TakeoverMediaNoticeHub.DropPendingTips();
             TakeoverMonitorOwnership.ResetForNewSession("reset saved game values");
-#if Y4NGZCOMPANY_CUSTOMPASS_PUBLIC
             QuotaTakeoverDebugController.ResetPending();
-#endif
         }
     }
 }

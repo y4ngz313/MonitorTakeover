@@ -16,6 +16,7 @@ using BepInEx.Bootstrap;
 using UnityEngine;
 
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCompany.Core.Compat;
 
 namespace Y4NGZCompany.ShipSystems.Takeover
 {
@@ -50,7 +51,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             {
                 if (!Chainloader.PluginInfos.ContainsKey(PluginGuid)) return;
 
-                var monitorWall = GameObject.Find("Environment/HangarShip/ShipModels2b/MonitorWall");
+                var monitorWall = MonitorWallLookup.FindWallRoot();
                 if (monitorWall == null)
                 {
                     TakeoverBootstrap.Log.LogInfo("[OBCCompat] OpenBodyCams loaded but MonitorWall not found at resolve time.");
@@ -71,13 +72,11 @@ namespace Y4NGZCompany.ShipSystems.Takeover
                     return;
                 }
 
-                // #599: OBC has native GeneralImprovements support. With
+                // OBC has native GeneralImprovements support. With
                 // UseBetterMonitors on it puts the BodyCamComponent on one of
                 // GI's replacement screens under
                 // MonitorWall/MonitorGroup(Clone)/Monitors/..., not on Cube.001.
-                // Searching the subtree covers vanilla and GI with one lookup —
-                // the old Cube.001-only check silently found nothing under GI and
-                // left OBC writing over the takeover.
+                // Searching the subtree covers vanilla and GI with one lookup.
                 if (!(monitorWall.GetComponentInChildren(bcType, true) is Behaviour bc))
                 {
                     TakeoverBootstrap.Log.LogInfo("[OBCCompat] No BodyCamComponent under MonitorWall — nothing to suppress.");
@@ -122,7 +121,7 @@ namespace Y4NGZCompany.ShipSystems.Takeover
             // Re-resolve when the cached behaviour has been destroyed:
             // GeneralImprovements rebuilds its MonitorGroup on every
             // StartOfRound.Start and on the client-join monitor sync, taking
-            // OBC's host object with it (#599).
+            // OBC's host object with it.
             if (!_resolved || (_present && _bodyCamBehaviour == null))
             {
                 _resolved = false;

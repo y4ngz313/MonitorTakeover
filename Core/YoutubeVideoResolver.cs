@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BepInEx;
 using Y4NGZCompany.Bootstrap;
+using Y4NGZCore.Diagnostics;
 
 namespace Y4NGZCompany.Core
 {
@@ -67,6 +68,10 @@ namespace Y4NGZCompany.Core
         private static DateTime _nextBinaryRefreshUtc;
         private static string _validatedFfmpegPath;
 
+        // Allow YouTube takeover videos on this PC. False until the config sets it, so nothing is
+        // downloaded or run before the player's choice is known.
+        private static volatile bool _allowed;
+
         private sealed class CachedResolution
         {
             internal YoutubeVideoStreams Streams;
@@ -91,6 +96,26 @@ namespace Y4NGZCompany.Core
             internal int Y;
         }
 
+        // Thrown at a stage boundary once Allow YouTube takeover videos is off: a resolution
+        // already queued or running then stops before its next download or process start.
+        private sealed class SwitchedOffException : Exception
+        {
+            internal SwitchedOffException()
+                : base("Allow YouTube takeover videos is off on this PC.")
+            {
+            }
+        }
+
+        internal static bool IsAllowed => _allowed;
+
+        internal static void SetAllowed(bool allowed) => _allowed = allowed;
+
+        private static void ThrowIfSwitchedOff()
+        {
+            if (!_allowed)
+                throw new SwitchedOffException();
+        }
+
         internal static bool IsYoutubeUrl(string value)
         {
             return TryNormalizeYoutubeUrl(value, out _);
@@ -98,11 +123,14 @@ namespace Y4NGZCompany.Core
 
         /// <summary>
         /// Synchronous cache probe: true only when the configured link has already
-        /// been resolved into a valid cached MP4 on this machine.
+        /// been resolved into a valid cached MP4 on this machine. False while YouTube videos are
+        /// off, so an earlier download is not played either.
         /// </summary>
         internal static bool TryGetCachedVideo(string value, out string path)
         {
             path = null;
+            if (!_allowed)
+                return false;
             if (!TryNormalizeYoutubeUrl(value, out string normalizedUrl))
                 return false;
             string cacheKey = ComputeTextSha256(CacheFormatVersion + "\n" + normalizedUrl);
@@ -120,6 +148,8 @@ namespace Y4NGZCompany.Core
         /// </summary>
         internal static void Prefetch(string value)
         {
+            if (!_allowed)
+                return;
             if (!IsYoutubeUrl(value) || TryGetCachedVideo(value, out _))
                 return;
             _ = ResolveAsync(value);
@@ -127,6 +157,8 @@ namespace Y4NGZCompany.Core
 
         internal static Task<YoutubeVideoStreams> ResolveAsync(string value)
         {
+            if (!_allowed)
+                return Task.FromResult<YoutubeVideoStreams>(null);
             if (!TryNormalizeYoutubeUrl(value, out string normalizedUrl))
                 return Task.FromResult<YoutubeVideoStreams>(null);
 
@@ -196,6 +228,14 @@ namespace Y4NGZCompany.Core
             try
             {
                 resolvedStreams = await ResolveCoreAsync(normalizedUrl).ConfigureAwait(false);
+            }
+            catch (SwitchedOffException)
+            {
+                if (LogGate.Once("MonitorTakeover.YoutubeSwitchedOff", LogScope.Session))
+                {
+                    TakeoverBootstrap.Log?.LogInfo(
+                        "[MonitorTakeover] Allow YouTube takeover videos was switched off; the YouTube download in progress stopped.");
+                }
             }
             catch (Exception e)
             {
@@ -321,6 +361,7 @@ namespace Y4NGZCompany.Core
             await BinaryGate.WaitAsync().ConfigureAwait(false);
             try
             {
+                ThrowIfSwitchedOff();
                 string binaryDirectory = GetToolCacheRoot();
 
                 string binaryName = GetYtDlpBinaryName();
@@ -345,6 +386,7 @@ namespace Y4NGZCompany.Core
                 {
                     string downloadUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/" + binaryName;
                     byte[] payload = await DownloadClient.GetByteArrayAsync(downloadUrl).ConfigureAwait(false);
+                    ThrowIfSwitchedOff();
                     if (payload == null || payload.Length < MinimumBinaryLength)
                         throw new InvalidDataException("The yt-dlp download was unexpectedly small.");
 
@@ -364,7 +406,7 @@ namespace Y4NGZCompany.Core
                     _nextBinaryRefreshUtc = now + BinaryRefreshInterval;
                     return binaryPath;
                 }
-                catch (Exception e)
+                catch (Exception e) when (!(e is SwitchedOffException))
                 {
                     if (!exists)
                         throw new IOException("yt-dlp could not be downloaded and no cached copy is available.", e);
@@ -384,6 +426,7 @@ namespace Y4NGZCompany.Core
 
         private static async Task<string> EnsureFfmpegAsync()
         {
+            ThrowIfSwitchedOff();
             string systemPath = FindExecutableOnPath(IsWindowsPlatform() ? "ffmpeg.exe" : "ffmpeg");
             if (!string.IsNullOrEmpty(systemPath))
                 return systemPath;
@@ -391,6 +434,7 @@ namespace Y4NGZCompany.Core
             await BinaryGate.WaitAsync().ConfigureAwait(false);
             try
             {
+                ThrowIfSwitchedOff();
                 if (!string.IsNullOrEmpty(_validatedFfmpegPath) && File.Exists(_validatedFfmpegPath))
                     return _validatedFfmpegPath;
 
@@ -476,6 +520,7 @@ namespace Y4NGZCompany.Core
 
         private static async Task DownloadFileAsync(string url, string destinationPath)
         {
+            ThrowIfSwitchedOff();
             using (HttpResponseMessage response = await DownloadClient.GetAsync(
                 url,
                 HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false))
@@ -525,6 +570,7 @@ namespace Y4NGZCompany.Core
 
             try
             {
+                ThrowIfSwitchedOff();
                 if (!process.Start())
                     throw new InvalidOperationException("The media helper did not start.");
 
@@ -882,6 +928,7 @@ namespace Y4NGZCompany.Core
             };
             try
             {
+                ThrowIfSwitchedOff();
                 if (!process.Start())
                     throw new InvalidOperationException("chmod did not start.");
                 process.WaitForExit();

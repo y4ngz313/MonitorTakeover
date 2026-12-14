@@ -1,6 +1,6 @@
 // TakeoverAudioPolicy.cs - LGUMonitorTakeover
 //
-// #861/#715: the one place that decides whether a loose takeover audio file (AlarmFile,
+// The one place that decides whether a loose takeover audio file (AlarmFile,
 // VoiceFiles, a local Soundtrack) may be used, and why not when it may not. The host and every
 // client run the same rules: the host when it publishes its selection, a client when it accepts
 // the published names and hashes. Deliberately free of Unity, BepInEx and Netcode so the exact
@@ -46,7 +46,11 @@ namespace Y4NGZCompany.Core
     /// <summary>The verdict on one audio file, with everything a diagnostic line needs.</summary>
     internal readonly struct TakeoverAudioFileCheck
     {
-        /// <summary>The config key the name came from: AlarmFile, VoiceFiles or Soundtrack.</summary>
+        /// <summary>
+        /// The setting the name came from: AlarmFile, VoiceFiles or Soundtrack, a quota's own key
+        /// (<c>[Quota 3] AlarmFile</c>), or a peer's label for a published file
+        /// (<c>AlarmFile for quota 3</c>).
+        /// </summary>
         internal readonly string Setting;
         /// <summary>The trimmed name as configured (host) or as published (client).</summary>
         internal readonly string Name;
@@ -307,9 +311,11 @@ namespace Y4NGZCompany.Core
         /// <summary>
         /// Host side VoiceFiles: up to <see cref="MaxVoiceClips"/> accepted files in list order,
         /// within the joined name/hash field caps. An entry past a limit is reported as
-        /// <see cref="TakeoverAudioFileStatus.OverLimit"/> and is not opened.
+        /// <see cref="TakeoverAudioFileStatus.OverLimit"/> and is not opened. Every check carries
+        /// <paramref name="setting"/>, the key the list came from (<c>VoiceFiles</c> or
+        /// <c>[Quota 3] VoiceFiles</c>).
         /// </summary>
-        internal static TakeoverVoiceSelection SelectHostVoices(string root, string configuredList)
+        internal static TakeoverVoiceSelection SelectHostVoices(string root, string setting, string configuredList)
         {
             var selection = new TakeoverVoiceSelection();
             string[] entries = SplitList(configuredList);
@@ -328,11 +334,11 @@ namespace Y4NGZCompany.Core
                 if (closedReason != null)
                 {
                     selection.Rejected.Add(new TakeoverAudioFileCheck(
-                        "VoiceFiles", entry, TakeoverAudioFileStatus.OverLimit, null, null, closedReason));
+                        setting, entry, TakeoverAudioFileStatus.OverLimit, null, null, closedReason));
                     continue;
                 }
 
-                TakeoverAudioFileCheck check = CheckHostFile(root, "VoiceFiles", entry);
+                TakeoverAudioFileCheck check = CheckHostFile(root, setting, entry);
                 if (!check.Accepted)
                 {
                     selection.Rejected.Add(check);
@@ -349,7 +355,7 @@ namespace Y4NGZCompany.Core
                 {
                     closedReason = $"does not fit: the VoiceFiles names sent to players are limited to {MaxVoiceNamesChars} characters in total";
                     selection.Rejected.Add(new TakeoverAudioFileCheck(
-                        "VoiceFiles", check.Name, TakeoverAudioFileStatus.OverLimit, null, null, closedReason));
+                        setting, check.Name, TakeoverAudioFileStatus.OverLimit, null, null, closedReason));
                     continue;
                 }
 
@@ -368,9 +374,10 @@ namespace Y4NGZCompany.Core
 
         /// <summary>
         /// Client side VoiceFiles: verifies each published name against its index-aligned hash.
-        /// Never more than <see cref="MaxVoiceClips"/> entries are opened.
+        /// Never more than <see cref="MaxVoiceClips"/> entries are opened. Every check carries
+        /// <paramref name="setting"/>, this peer's label for the published list.
         /// </summary>
-        internal static List<TakeoverAudioFileCheck> VerifyPublishedVoices(string root, string names, string hashes)
+        internal static List<TakeoverAudioFileCheck> VerifyPublishedVoices(string root, string setting, string names, string hashes)
         {
             string[] published = SplitList(names);
             string[] publishedHashes = SplitList(hashes);
@@ -379,13 +386,13 @@ namespace Y4NGZCompany.Core
             {
                 if (index >= MaxVoiceClips)
                 {
-                    result.Add(new TakeoverAudioFileCheck("VoiceFiles", published[index], TakeoverAudioFileStatus.OverLimit,
+                    result.Add(new TakeoverAudioFileCheck(setting, published[index], TakeoverAudioFileStatus.OverLimit,
                         null, null, $"is over the {MaxVoiceClips}-file VoiceFiles limit"));
                     continue;
                 }
 
                 string hash = index < publishedHashes.Length ? publishedHashes[index] : string.Empty;
-                result.Add(VerifyPublishedFile(root, "VoiceFiles", published[index], hash));
+                result.Add(VerifyPublishedFile(root, setting, published[index], hash));
             }
             return result;
         }

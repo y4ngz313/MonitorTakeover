@@ -3,11 +3,11 @@ using System;
 namespace Y4NGZCompany.ShipSystems.Takeover
 {
     /// <summary>
-    /// One-per-rollover gate for the quota hooks. On the host a single rollover can drive the
-    /// patched methods three times: the SyncNewProfitQuotaClientRpc send stub, its loopback
-    /// execution of the same method body, and the TimeOfDay.SetNewProfitQuota postfix. A
-    /// rollover is identified by save file plus fulfilled-quota count, so every fire after the
-    /// first is dropped instead of relying on the side effects happening to be idempotent.
+    /// One-per-rollover gate for the quota hooks. On the host a single rollover reaches the quota
+    /// hooks more than once: the SyncNewProfitQuotaClientRpc patch (the send stub, then its
+    /// loopback execution) and the QuotaRolloverFinalized subscriber. A rollover is identified by
+    /// save file plus fulfilled-quota count, so every call after the first is dropped instead of
+    /// relying on the side effects being idempotent.
     /// </summary>
     internal sealed class QuotaRolloverDedup
     {

@@ -1,13 +1,7 @@
-// ShipSystemsTakeoverBridge.cs — #611 task 1.3.
-//
-// Handing the monitor wall to the takeover, and giving it back.
-//
-// This used to resolve "Y4NGZCompany.ShipSystems.Layout.ShipSystemsApi, Y4NGZCompany" and probe
-// for an overload taking a Texture, falling back to a no-arg call "for compatibility with an
-// older split ShipSystems module". Both halves of that are gone: the string names the monolith
-// and cannot survive the split, and the overload probe is now a contract member with a defined
-// shape. The Texture-versus-no-Texture choice lives in the provider, where the engine types
-// are, so this side no longer reflects to find out what the other side can accept.
+// Hands the monitor wall to the takeover and gives it back through Core's
+// ShipSystemsServices external-monitor-takeover calls. Core registers the sink behind them
+// (ShipPresentationScopes, under ModuleCapabilities.ExternalMonitorTakeover), so the scope is
+// held in Core, and Ship Systems' power visuals, when installed, defer while it is.
 
 using UnityEngine;
 using Y4NGZCore.Modules.ShipSystems;
